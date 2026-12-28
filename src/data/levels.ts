@@ -54,15 +54,21 @@ export const LEVELS: Level[] = [
   },
 ];
 
+/** 标准答案按关卡沙盒缓存：原 SQL 都很慢，不必每次判题都重跑 */
+const truth = new WeakMap<Database, Map<string, { rows: string; n: number }>>();
+
 export interface Verdict { ok: boolean; reads: number; text: string }
 /** baseline 是开局时的索引名单，用来数新建了几个。 */
 export function judge(l: Level, r: RunResult, db: Database, baseline: Set<string>): Verdict | null {
   if (r.stmt.k !== 'select') return null;
   const out = (ok: boolean, text: string): Verdict => ({ ok, reads: r.logical, text });
-  const want = db.run(l.sql, { pool: new BufferPool(db.pool.capacity) });
-  const ordered = want.stmt.k === 'select' && want.stmt.orderBy.length > 0;
+  const ordered = /ORDER\s+BY/i.test(l.sql);
   const norm = (x: RunResult) => { const s = x.rows.map((y) => JSON.stringify(y)); return (ordered ? s : s.sort()).join('\n'); };
-  if (norm(want) !== norm(r)) return out(false, `结果和原来的不一样：应当返回 ${want.affected} 行，现在是 ${r.affected} 行${want.affected === r.affected ? '，内容或顺序不同' : ''}。`);
+  let cache = truth.get(db);
+  if (!cache) truth.set(db, (cache = new Map()));
+  let want = cache.get(l.id);
+  if (!want) { const w = db.run(l.sql, { pool: new BufferPool(db.pool.capacity) }); cache.set(l.id, (want = { rows: norm(w), n: w.affected })); }
+  if (want.rows !== norm(r)) return out(false, `结果和原来的不一样：应当返回 ${want.n} 行，现在是 ${r.affected} 行${want.n === r.affected ? '，内容或顺序不同' : ''}。`);
   const made = [...db.indexes.keys()].filter((n) => !baseline.has(n)).length;
   if (made > l.maxIndex) return out(false, l.maxIndex ? `新建了 ${made} 个索引，这一关最多 ${l.maxIndex} 个。先 DROP INDEX 去掉多余的。` : '这一关不允许新建索引，只能改写 SQL。先 DROP INDEX 去掉它。');
   if (l.id === 'skew' && r.stmt.hints.length) return out(false, '这一关不准使用提示。');

@@ -10,6 +10,8 @@ import { cleanNumber, cmpValue, SqlError, type Column, type Row, type Value } fr
 export interface ExecCtx extends RunEnv {
   /** 子查询编号 → 子计划 */
   subs: Map<number, PlanNode>;
+  /** 录像写满后，事件不再穿过层层生成器上报，而是在产生它的那一层就地计数：长查询能快好几倍 */
+  tap: { full: boolean; count(e: Ev): void; skip(op: number): void };
   /** 表达式求值途中产生的事件（来自子查询），由最近的 exec 外壳转交出去 */
   side: Ev[];
   tables: Map<string, Table>;
@@ -34,14 +36,19 @@ interface Param { row: Row; schema: Slot[] }
  * 具体算法见各 impl。整棵计划就是一串套在一起的生成器：拉一下，动一步。
  */
 export function* exec(n: PlanNode, ctx: ExecCtx, param?: Param): Gen {
-  yield { t: 'open', op: n.id };
+  const { tap } = ctx;
+  if (tap.full) tap.count({ t: 'open', op: n.id }); else yield { t: 'open', op: n.id };
   for (const x of impl(n, ctx, param)) {
     if (ctx.side.length) yield* ctx.side.splice(0);
-    if (isRow(x)) yield { t: 'row', op: n.id, row: x };
-    yield x;
+    if (isRow(x)) {
+      const e: Ev = { t: 'row', op: n.id, row: x };
+      if (tap.full) tap.count(e); else yield e;
+      yield x;
+    } else if (tap.full) tap.count(x);
+    else yield x;
   }
   if (ctx.side.length) yield* ctx.side.splice(0);
-  yield { t: 'close', op: n.id };
+  if (tap.full) tap.count({ t: 'close', op: n.id }); else yield { t: 'close', op: n.id };
 }
 
 /**
@@ -108,6 +115,7 @@ function* tableFull(n: PlanNode, ctx: ExecCtx): Gen {
       if (!src) continue;
       const row = [...src, makeRid(p.id, s)];
       if (ok(row)) yield row;
+      else if (ctx.tap.full) ctx.tap.skip(n.id);
       else yield { t: 'skip', op: n.id, row };
     }
   }
@@ -176,6 +184,7 @@ function* nestedLoops(n: PlanNode, ctx: ExecCtx, param?: Param): Gen {
       if (!isRow(b)) { yield b; continue; }
       const row = [...a, ...b];
       if (ok(row)) { matched = true; if (n.semi) break; yield row; }
+      else if (ctx.tap.full) ctx.tap.skip(n.id);
       else yield { t: 'skip', op: n.id, row };
     }
     if (n.semi) { if (matched === (n.semi === 'semi')) yield a; else yield { t: 'skip', op: n.id, row: a }; }

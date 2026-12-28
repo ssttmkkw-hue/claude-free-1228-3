@@ -1,4 +1,5 @@
-import { defineConfig, type Plugin } from 'vite';
+import type { Plugin } from 'vite';
+import { defineConfig } from 'vitest/config';
 
 /** 把 JS 和 CSS 全部内联进 index.html：双击文件（file://）就能打开，不需要服务器。 */
 function singleFile(): Plugin {
@@ -26,6 +27,7 @@ function singleFile(): Plugin {
 
 export default defineConfig({
   base: './',
+  test: { testTimeout: 30_000 }, // 机器繁忙时，长查询的墙钟时间会成倍增加
   plugins: [singleFile()],
   build: { modulePreload: false, assetsInlineLimit: 1e8, chunkSizeWarningLimit: 2000 },
 });

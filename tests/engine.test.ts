@@ -76,6 +76,13 @@ describe('算子与优化器', () => {
     expect([b.logical, b.physical]).toEqual([44, 0]);
   });
   it('LRU 在循环大扫描下全部失效', () => { q('select * from orders'); expect(q('select * from orders').physical).toBe(128); });
+  it('录像写满后停止逐条记录，但各项统计仍然完整', () => {
+    const r = q('select count(*) from customers c where (select count(*) from orders o where o.customer_id = c.customer_id) = 0');
+    expect(r.truncated).toBe(true);
+    const full = [...walkPlan(r.plan!)].filter((n) => n.op === 'TABLE_FULL').find((n) => n.obj === 'ORDERS')!;
+    const o = r.op.get(full.id)!;
+    expect([o.starts, o.logical, o.rows + o.skipped]).toEqual([400, 400 * 128, 400 * 3000]);
+  });
   it('独立缓冲池不影响主缓冲池', () => {
     const l = db.pool.logical;
     db.run('select * from emp', { pool: new BufferPool(8) });

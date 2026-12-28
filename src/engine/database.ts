@@ -123,7 +123,7 @@ export class Database {
 
   private ctx(pool = this.pool, plan?: PlanNode): ExecCtx {
     return withSubs({
-      tables: this.tables, indexes: this.indexes, pool, undo: [], side: [],
+      tables: this.tables, indexes: this.indexes, pool, undo: [], side: [], tap: { full: false, count: () => {}, skip: () => {} },
       subs: new Map(plan ? [...walkPlan(plan)].flatMap((n) => (n.subs ?? []).map((s) => [s.id, s.plan] as const)) : []),
       pageOf: (id) => this.heap.get(id)!,
       allocHeap: (t) => { const p = newHeapPage(this.alloc()); this.heap.set(p.id, p); t.pages.push(p); return p; },
@@ -179,7 +179,8 @@ export class Database {
         res.columns = plan.schema.map((s) => ({ name: s.name, type: s.type }));
         this.snapshotPlan(res, plan, pool);
         if (stmt.k === 'explain') { res.explainOnly = true; res.message = '只生成了执行计划，没有执行。'; break; }
-        this.record(res, exec(plan, this.ctx(pool, plan)), pool, true);
+        const ctx = this.ctx(pool, plan);
+        this.record(res, exec(plan, ctx), ctx, true);
         res.message = `返回 ${res.affected} 行`;
         break;
       }
@@ -216,7 +217,7 @@ export class Database {
         res.plan = top;
         this.snapshotPlan(res, top, pool, t.name);
         const ctx = this.ctx(pool, top);
-        this.atomic(ctx, () => this.record(res, insertRows(0, t, rows, ctx, from), pool, false));
+        this.atomic(ctx, () => this.record(res, insertRows(0, t, rows, ctx, from), ctx, false));
         res.message = `已插入 ${res.affected} 行`;
         break;
       }
@@ -228,7 +229,7 @@ export class Database {
         res.opt = pl.trace;
         this.snapshotPlan(res, res.plan, pool, t.name);
         const ctx = this.ctx(pool, res.plan);
-        this.atomic(ctx, () => this.record(res, exec(res.plan!, ctx), pool, false));
+        this.atomic(ctx, () => this.record(res, exec(res.plan!, ctx), ctx, false));
         res.message = `已${stmt.k === 'delete' ? '删除' : '更新'} ${res.affected} 行`;
         break;
       }
@@ -305,24 +306,32 @@ export class Database {
   }
 
   /** 驱动最外层生成器，一边统计一边录下事件。 */
-  private record(res: RunResult, gen: Gen, pool: BufferPool, keepRows: boolean) {
+  private record(res: RunResult, gen: Gen, ctx: ExecCtx, keepRows: boolean) {
+    const { pool, tap } = ctx;
     const l0 = pool.logical, p0 = pool.physical, w0 = pool.writes;
     const stat = (id: number) => { let s = res.op.get(id); if (!s) res.op.set(id, (s = { rows: 0, starts: 0, logical: 0, physical: 0, skipped: 0 })); return s; };
     let steps = 0;
-    for (const x of gen) {
-      if (isRow(x)) {
-        res.affected++;
-        if (keepRows && res.rows.length < 5000) res.rows.push(x);
-        continue;
-      }
-      if (++steps > MAX_STEPS) throw new SqlError('这条语句执行的步骤太多，已中止', 0, 1, '看看是不是漏写了连接条件，造成了笛卡尔积。', 'ORA-01013');
+    const tick = () => { if (++steps > MAX_STEPS) throw new SqlError('这条语句执行的步骤太多，已中止', 0, 1, '看看是不是漏写了连接条件，造成了笛卡尔积。', 'ORA-01013'); };
+    const count = (x: Ev) => {
+      tick();
       switch (x.t) {
         case 'open': stat(x.op).starts++; break;
         case 'row': stat(x.op).rows++; break;
         case 'skip': stat(x.op).skipped++; break;
         case 'page': { const s = stat(x.op); s.logical++; if (!x.hit) s.physical++; break; }
       }
+    };
+    tap.count = count;
+    tap.skip = (op) => { tick(); stat(op).skipped++; };
+    for (const x of gen) {
+      if (isRow(x)) {
+        res.affected++;
+        if (keepRows && res.rows.length < 5000) res.rows.push(x);
+        continue;
+      }
+      count(x);
       if (res.events.length < MAX_TRACE) res.events.push(x);
+      else tap.full = true;
     }
     res.totalEvents = steps;
     res.truncated = steps > res.events.length;
