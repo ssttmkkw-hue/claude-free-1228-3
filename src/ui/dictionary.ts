@@ -1,14 +1,28 @@
-import type { Database } from '../engine';
-import { h, fill } from './dom';
+import { cleanName, decodeText, inferCsv, type Database } from '../engine';
+import { h, fill, toast } from './dom';
 import { mountTree } from './treeview';
 
-export interface DictActions { run(sql: string): void; exec(sql: string): void; reset(): void }
+export interface DictActions { run(sql: string): void; exec(sql: string): void; reset(): void; changed(msg: string): void }
+
+const MAX_CSV = 30000;
+async function importCsv(file: File, db: Database, act: DictActions) {
+  try {
+    const { columns, rows } = inferCsv(decodeText(await file.arrayBuffer()));
+    if (rows.length > MAX_CSV) throw new Error(`共 ${rows.length} 行，最多支持 ${MAX_CSV} 行。先截取一部分再导入。`);
+    let name = cleanName(file.name.replace(/\.[^.]*$/, ''), 'IMPORTED');
+    for (let k = 2, base = name; db.tables.has(name) || db.indexes.has(name); k++) name = `${base}_${k}`;
+    db.importTable(name, columns, rows, `导入自 ${file.name}`);
+    act.changed(`已导入 ${rows.length} 行到表 ${name}`);
+  } catch (e) { toast('导入失败：' + (e as Error).message, true); }
+}
 
 /** 数据字典：表结构、统计信息、索引，以及索引的真实形状。 */
 export function dictionaryView(el: HTMLElement, db: Database, act: DictActions) {
   const tables = [...db.tables.values()];
+  const file = h('input', { type: 'file', accept: '.csv,.tsv,.txt', 'aria-label': '选择 CSV 文件', onchange: () => { const f = file.files?.[0]; if (f) importCsv(f, db, act); file.value = ''; } }) as HTMLInputElement;
+  file.hidden = true;
   fill(el,
-    h('div.cmp-bar', null, h('button', { onclick: () => act.exec('ANALYZE') }, '收集全部统计信息'), h('button', { onclick: () => act.exec('ANALYZE COMPUTE STATISTICS FOR ALL COLUMNS') }, '收集统计信息和直方图'), h('button.danger', { onclick: () => act.reset() }, '重置为示例数据'),
+    h('div.cmp-bar', null, h('button', { onclick: () => act.exec('ANALYZE') }, '收集全部统计信息'), h('button', { onclick: () => act.exec('ANALYZE COMPUTE STATISTICS FOR ALL COLUMNS') }, '收集统计信息和直方图'), h('button', { onclick: () => file.click(), title: '第一行为表头，自动识别类型和编码（UTF-8 或 GBK）' }, '导入 CSV'), file, h('button.danger', { onclick: () => act.reset() }, '重置为示例数据'),
       h('p', null, '数据保存在这个浏览器里。重置会丢掉你建的表、索引和改动。')),
     h('div.tables', null, tables.map((t) => {
       const ixs = [...db.indexes.values()].filter((x) => x.table === t.name);

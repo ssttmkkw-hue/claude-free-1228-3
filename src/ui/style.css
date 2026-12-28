@@ -253,3 +253,9 @@ details { margin-top: 16px; color: var(--ink-2); font-size: 13px; } summary { cu
 .after.fail { background: var(--hot-soft); } .hints { padding-left: 20px; margin: 12px 0 0; font-size: 13px; } .hints li { margin-bottom: 5px; }
 .labs > pre { background: var(--raise); padding: 9px 10px; border-radius: 5px; white-space: pre-wrap; }
 .sandbox .left { box-shadow: inset 0 3px 0 var(--hot); }
+
+/* 读计划 */
+.xcols { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 22px; } .xplan textarea { width: 100%; height: 330px; font: 12px/1.55 var(--mono); white-space: pre; overflow: auto; color: var(--ink); background: var(--raise); border: 1px solid var(--line); border-radius: 5px; padding: 10px; resize: vertical; }
+.xplan .planview { background: var(--surface); border-radius: 5px; height: 520px; } .xdetail { margin-top: 14px; }
+.finds { list-style: none; padding: 0; margin: 0; } .finds li { padding: 9px 13px; margin-bottom: 7px; border-radius: 5px; background: var(--surface); } .finds .bad { background: var(--red-soft); } .finds .warn { background: var(--hot-soft); color: var(--ink); font-weight: 400; } .finds .link { padding-left: 0; }
+@media (max-width: 1100px) { .xcols { grid-template-columns: minmax(0, 1fr); } }

@@ -34,12 +34,17 @@ export class Specimen {
         h('span.group', null, k, h('button.primary', { onclick: go(() => { const n = val(k); if (n !== null) insert([n]); }) }, '插入'), h('button', { onclick: go(() => { const n = val(k); if (n !== null) this.scan({ key: [n], inc: true }, { key: [n], inc: true }, `查找 ${n}`); }) }, '查找'),
           h('button', { onclick: go(() => { const n = val(k); if (n === null) return; if (!this.tree.hasKey([n])) return toast(`树里没有 ${n}`, true); this.play(this.tree.delete({ key: [n], rid: n * 1000 }), `删除 ${n}`); }) }, '删除')),
         h('span.group', null, a, '～', b, h('button', { onclick: go(() => { const x = val(a), y = val(b); if (x !== null && y !== null) this.scan({ key: [x], inc: true }, { key: [y], inc: true }, `范围扫描 ${x} ～ ${y}`); }) }, '范围扫描')),
-        h('span.group', null, h('button', { onclick: () => insert(Array.from({ length: 10 }, () => this.unused())) }, '随机插 10 个'), h('button', { onclick: () => { const m = Math.max(0, ...[...this.tree.all()].map((e) => e.key[0] as number)); insert(Array.from({ length: 10 }, (_, i) => m + (i + 1))); } }, '递增插 10 个')),
+        h('span.group', null, h('button', { onclick: () => insert(this.unused(10)) }, '随机插 10 个'), h('button', { onclick: () => { const m = Math.max(0, ...[...this.tree.all()].map((e) => e.key[0] as number)); insert(Array.from({ length: 10 }, (_, i) => m + (i + 1))); } }, '递增插 10 个')),
         h('span.group', null, cap, sp, h('button', { onclick: () => this.reset() }, '清空重来'))),
       this.stat, this.stage, h('h3', null, '发生了什么', h('small', null, '点任意一步可以回看')), this.log);
     this.reset();
   }
-  private unused(): number { const has = new Set([...this.tree.all()].map((e) => e.key[0])); for (;;) { const n = 1 + Math.floor(Math.random() * Math.max(99, has.size * 4)); if (!has.has(n)) return n; } }
+  private unused(count: number): number[] {
+    const has = new Set([...this.tree.all()].map((e) => e.key[0]));
+    const out: number[] = [], span = Math.max(99, (has.size + count) * 4);
+    while (out.length < count) { const n = 1 + Math.floor(Math.random() * span); if (!has.has(n)) { has.add(n); out.push(n); } }
+    return out;
+  }
   private snap(): LiveTree { return { root: this.tree.root, nodes: new Map(this.tree.nodes) }; }
   private reset() {
     this.id = 1;

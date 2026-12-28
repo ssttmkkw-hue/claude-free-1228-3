@@ -23,6 +23,9 @@ function layout(root: PlanNode): { pos: Map<number, Pos>; w: number; h: number }
   return { pos, w: Math.max(1, next) * (W + GX) - GX, h: (deep + 1) * (H + GY) - GY };
 }
 
+/** 节点里空间有限，上万的数字缩写成「8.1万」。 */
+const short = (n: number) => (n >= 1e8 ? `${(n / 1e8).toFixed(1)}亿` : n >= 1e4 ? `${(n / 1e4).toFixed(n >= 1e5 ? 0 : 1)}万` : n.toLocaleString('en-US'));
+
 /** 估算与实际差多少倍；用来提醒“坏计划往往始于错误的估算”。 */
 export function misestimate(est: number, act: number): number {
   const a = Math.max(1, est), b = Math.max(1, act);
@@ -71,8 +74,8 @@ export class PlanView {
         <rect class="box" width="${W}" height="${H}" rx="5"/>
         <text class="op" x="10" y="18">${esc(clip(n.label, 32))}</text>
         <text class="cn" x="10" y="36">${esc(n.cn)}${n.obj ? `<tspan class="obj" dx="5">${esc(clip(n.obj + (n.alias && n.alias !== n.obj ? ' ' + n.alias : ''), 17))}</tspan>` : ''}</text>
-        <text class="cost" x="${W - 10}" y="18" text-anchor="end">${noEst || n.label.length > 24 ? '' : `代价 ${fmtNum(n.cost)}`}</text>
-        <text class="est" x="10" y="54">${noEst ? '' : `估 ${fmtNum(n.rows)} 行`}<tspan class="act" dx="8"></tspan></text><text class="io" x="${W - 10}" y="54" text-anchor="end"></text>
+        <text class="cost" x="${W - 10}" y="18" text-anchor="end">${noEst || n.label.length > 24 || !Number.isFinite(n.cost) ? '' : `代价 ${fmtNum(n.cost)}`}</text>
+        <text class="est" x="10" y="54">${noEst || !Number.isFinite(n.rows) ? '' : `估 ${fmtNum(n.rows)} 行`}<tspan class="act" dx="8"></tspan></text><text class="io" x="${W - 10}" y="54" text-anchor="end"></text>
       </g>`;
     }
     this.el.innerHTML = `<svg class="plan" viewBox="${-pad} ${-pad} ${w + pad * 2} ${h + pad * 2}" role="group" aria-label="执行计划树">${edges}${nodes}</svg>`;
@@ -112,10 +115,10 @@ export class PlanView {
       if (o) {
         const bad = done && n.op !== 'INSERT' ? misestimate(n.rows * Math.max(1, o.starts), o.rows) : 1;
         // STOPKEY 提前收工时，下层没跑完是正常的，不算估错
-        const cut = [...walkPlan(this.res.plan)].some((x) => x.op === 'STOPKEY' && x !== n && [...walkPlan(x)].includes(n));
-        act.textContent = `实 ${o.rows.toLocaleString('en-US')}${o.starts > 1 ? ` / ${o.starts.toLocaleString('en-US')} 次` : ' 行'}`;
+        const cut = o.rows < n.rows * o.starts && [...walkPlan(this.res.plan)].some((x) => x.op === 'STOPKEY' && x !== n && [...walkPlan(x)].includes(n));
+        act.textContent = `实 ${short(o.rows)}${o.starts > 1 ? ` / ${short(o.starts)} 次` : ' 行'}`;
         act.classList.toggle('bad', bad >= 8 && !cut);
-        g.querySelector('.io')!.innerHTML = o.logical ? `<tspan class="lr">读 ${o.logical}</tspan>${o.physical ? `<tspan class="pr" dx="5">物理 ${o.physical}</tspan>` : ''}` : '';
+        g.querySelector('.io')!.innerHTML = o.logical ? `<tspan class="lr">读 ${short(o.logical)}</tspan>${o.physical ? `<tspan class="pr" dx="5">物理 ${short(o.physical)}</tspan>` : ''}` : '';
       } else { act.textContent = ''; g.querySelector('.io')!.textContent = ''; }
       const edge = this.svg.querySelector<SVGPathElement>(`path[data-from="${n.id}"]`);
       if (edge) {

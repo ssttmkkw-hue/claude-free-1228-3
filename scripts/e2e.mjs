@@ -86,14 +86,21 @@ for (let i = 0; i < 4; i++) await page.getByRole('button', { name: /^下一步/ 
 ok(/ORA-00060/.test(await text('.txgrid')), '事务实验室演示死锁');
 await shot('14-事务');
 
+await view('读计划');
+ok(/隐式类型转换/.test(await text('.finds')) && (await page.locator('.xplan .node').count()) === 8, '读计划：示例画出 8 个节点并给出点评');
+await shot('16-读计划');
+await page.getByRole('button', { name: '取解剖台最近的计划' }).click();
+ok(/T1/.test(await text('.xplan .planview')), '读计划：可接收解剖台的计划');
+
 await view('数据字典');
-ok((await page.locator('section.table').count()) === 7, '数据字典列出 7 张表');
+await page.getByLabel('选择 CSV 文件').setInputFiles({ name: '城市.csv', mimeType: 'text/csv', buffer: Buffer.from([0xb3, 0xc7, 0xca, 0xd0, 0x2c, 0x6e, 0x0a, 0xb1, 0xb1, 0xbe, 0xa9, 0x2c, 0x31, 0x0a]) });
+await page.waitForFunction(() => /北京/.test(document.querySelector('.tables')?.textContent ?? ''));
+ok(true, '导入 GBK 编码的 CSV');
+await page.getByRole('button', { name: '重置为示例数据' }).click();
+await page.waitForTimeout(400);
+ok((await page.locator('section.table').count()) === 6, '一键重置，恢复 6 张表');
 await page.getByRole('button', { name: '看树' }).first().click();
 await shot('10-数据字典');
-await page.getByRole('button', { name: '重置为示例数据' }).click();
-await page.waitForTimeout(500);
-ok((await page.locator('section.table').count()) === 6, '一键重置');
-
 await view('解剖台');
 if (await page.locator('.labs').isHidden()) await page.getByRole('button', { name: '引导实验' }).click();
 await page.getByRole('button', { name: /B\+ 树的分裂与长高/ }).click();

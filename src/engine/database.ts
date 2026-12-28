@@ -99,6 +99,12 @@ export class Database {
     const ctx = this.ctx();
     for (const _ of insertRows(0, this.table(table), rows.map((row) => ({ row, pos: 0, end: 0 })), ctx)) void _;
   }
+  /** 从 CSV 建表：中途失败则整张表都不留下。 */
+  importTable(name: string, columns: Column[], rows: Row[], comment = '') {
+    this.createTable(name, columns, undefined, [], comment);
+    try { this.load(name, rows); } catch (e) { this.run(`DROP TABLE "${name}"`); throw e; }
+    this.analyze(name);
+  }
   /** 重新整理某个索引：批量加载后叶子更紧凑。 */
   rebuildIndex(name: string) {
     const ix = this.indexes.get(name)!;

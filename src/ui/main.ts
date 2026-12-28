@@ -15,6 +15,7 @@ import { Specimen } from './specimen';
 import { TxLab } from './txlab';
 import { getPref, loadDump, saveDump, setPref, clearDump } from './store';
 import { mountTree } from './treeview';
+import { XplanView } from './xplanview';
 
 const FIRST = `-- 按 Ctrl/⌘ + Enter 运行，光标在哪条语句就运行哪条
 SELECT d.dname 部门, COUNT(*) 人数, ROUND(AVG(e.sal)) 平均月薪
@@ -26,8 +27,8 @@ ORDER  BY 平均月薪 DESC;`;
 
 type TabId = 'storage' | 'tree' | 'op' | 'opt' | 'syntax' | 'log';
 const TABS: [TabId, string][] = [['storage', '读块'], ['tree', '索引树'], ['op', '算子'], ['opt', '优化器'], ['syntax', '语法树'], ['log', '步骤']];
-type ViewId = 'lab' | 'compare' | 'btree' | 'tx' | 'dict';
-const VIEWS: [ViewId, string][] = [['lab', '解剖台'], ['compare', '计划对比'], ['btree', 'B+ 树标本'], ['tx', '事务实验室'], ['dict', '数据字典']];
+type ViewId = 'lab' | 'compare' | 'btree' | 'tx' | 'xplan' | 'dict';
+const VIEWS: [ViewId, string][] = [['lab', '解剖台'], ['compare', '计划对比'], ['btree', 'B+ 树标本'], ['tx', '事务实验室'], ['xplan', '读计划'], ['dict', '数据字典']];
 
 async function boot() {
   let pool = getPref('pool', DEFAULT_POOL);
@@ -64,8 +65,8 @@ async function boot() {
   const player = new Player((f, done) => onFrame(f, done));
   const right = h('div.right', null, stages, planHost, h('div.playbox', null, player.el, say), tabBar, panel);
   const bench = h('div.view.bench', null, labsEl, left, right);
-  const cmpView = h('div.view.pad'), treeView = h('div.view.pad'), txView = h('div.view.pad'), dictView = h('div.view.pad');
-  const views: Record<ViewId, HTMLElement> = { lab: bench, compare: cmpView, btree: treeView, tx: txView, dict: dictView };
+  const cmpView = h('div.view.pad'), treeView = h('div.view.pad'), txView = h('div.view.pad'), xView = h('div.view.pad'), dictView = h('div.view.pad');
+  const views: Record<ViewId, HTMLElement> = { lab: bench, compare: cmpView, btree: treeView, tx: txView, xplan: xView, dict: dictView };
 
   const nav = h('nav', { 'aria-label': '主导航' }, VIEWS.map(([id, l]) => h('button', { 'data-view': id, onclick: () => setView(id) }, l)));
   const poolSel = h('select', { title: '缓冲池能放多少个数据块', 'aria-label': '缓冲池大小', onchange: () => { pool = Number(poolSel.value); setPref('pool', pool); db.setPoolSize(pool); mine?.setPoolSize(pool); toast(`缓冲池改为 ${pool} 格，已清空`); } }, [8, 16, 32, 48, 96, 192, 384].map((n) => h('option', { value: n }, `缓冲池 ${n} 格`))) as HTMLSelectElement;
@@ -108,11 +109,13 @@ async function boot() {
     }
     if (v === 'btree' && !specimen) treeView.append((specimen = new Specimen()).el);
     if (v === 'tx' && !txView.childElementCount) txView.append(new TxLab().el);
+    if (v === 'xplan' && !xView.childElementCount) xView.append(new XplanView(() => res).el);
     if (v === 'dict') renderDict();
   }
   const renderDict = () => dictionaryView(dictView, db, {
     run: (s) => { setView('lab'); ed.set(s); run('all'); },
     exec: (s) => { try { toast(db.run(s).message); persist(); renderDict(); } catch (e) { toast((e as Error).message, true); } },
+    changed: (m) => { toast(m); persist(); renderDict(); },
     reset: async () => {
       if (mine) return toast('闯关沙盒里不能重置，请先离开关卡', true);
       if (!confirm('重置会删除你建的表、索引和全部改动，恢复成最初的示例数据。确定吗？')) return;
