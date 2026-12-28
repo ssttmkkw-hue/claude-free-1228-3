@@ -1,5 +1,5 @@
-import { BLOCK_SIZE, COST, exprText, fmtNum, HASH_BUCKETS, walkPlan, type Expr, type OptTrace, type PlanNode, type RunResult, type SelectStmt, type Stmt, type Token } from '../engine';
-import { clip, esc, fill, h } from './dom';
+import { BLOCK_SIZE, COST, exprText, toCsv, fmtNum, HASH_BUCKETS, walkPlan, type Expr, type OptTrace, type PlanNode, type RunResult, type SelectStmt, type Stmt, type Token } from '../engine';
+import { clip, esc, fill, h, toast } from './dom';
 import { describe, type Frame } from './replay';
 
 const pct = (x: number) => (x === 0 ? '0' : x >= 0.1 ? (x * 100).toFixed(0) : x >= 0.001 ? (x * 100).toFixed(1) : (x * 100).toFixed(3)) + '%';
@@ -67,7 +67,7 @@ export function opPanel(el: HTMLElement, res: RunResult, f: Frame, id: number | 
   const list = (t: string, xs: Expr[]) => (xs.length ? h('div.pred', null, h('b', null, t), xs.map((x) => h('code', null, exprText(x)))) : null);
   const live: Node[] = [];
   const hb = f.hash.get(n.id);
-  if (n.op === 'HASH_JOIN') {
+  if (n.op === 'HASH_JOIN' || n.op === 'SET_HASH') {
     const b = hb ?? Array(HASH_BUCKETS).fill(0), max = Math.max(1, ...b);
     live.push(h('h4', null, `哈希表：${b.reduce((x, y) => x + y, 0)} 行，分在 ${HASH_BUCKETS} 个桶里`),
       h('div.buckets', null, b.map((v, i) => h('div.bucket' + (f.bucket?.op === n.id && f.bucket.b === i ? (f.bucket.probe ? '.probe' : '.build') : ''), { title: `${i + 1} 号桶：${v} 行` }, h('span', { style: `height:${(v / max) * 100}%` }), h('em', null, v || '')))));
@@ -78,6 +78,8 @@ export function opPanel(el: HTMLElement, res: RunResult, f: Frame, id: number | 
     live.push(h('h4', null, `${n.op === 'DISTINCT' ? '不同的值' : '分组'}：${g.size} 个${g.size > 60 ? '（显示最新 60 个）' : ''}`),
       h('div.groups', null, rows.map(([k, v]) => h('div' + (f.group?.op === n.id && f.group.key === k ? '.on' : ''), null, h('span', null, clip(k, 24)), h('i', { style: `width:${(v / max) * 100}%` }), h('em', null, v)))));
   }
+  const m = f.merge.get(n.id);
+  if (m) live.push(h('h4', null, '两侧指针'), h('div.merge', null, h('b' + (m.c < 0 ? '.on' : ''), null, clip(m.l, 24)), h('em', null, m.c === 0 ? '= 匹配' : m.c < 0 ? '< 左边前进' : '> 右边前进'), h('b' + (m.c > 0 ? '.on' : ''), null, clip(m.r, 24))));
   const s = f.sort.get(n.id);
   if (s) live.push(h('h4', null, s.done ? '排序完成，正在输出' : '正在收集待排序的行'), h('p', null, `排序区里有 ${s.n} 行${n.topN !== undefined ? `，上限 ${n.topN} 行，多出来的立刻丢弃` : ''}。`));
   fill(el,
@@ -100,7 +102,7 @@ export function optPanel(el: HTMLElement, opt: OptTrace | undefined, onCompare: 
       h('div.cbar', { style: `width:${Math.max(1.5, (Math.log1p(c.cost) / Math.log1p(max)) * 100)}%` }),
       h('div.cmain', null, h('b', null, fmtNum(c.cost)), h('code', null, c.summary), i > 0 ? h('button.link', { onclick: () => onCompare(c.hint), title: c.hint }, '与胜者对比') : h('span.tag', null, '选中')),
       h('p', null, c.reason)))),
-    h('p.legend', null, '记号：⟳ 嵌套循环（左驱动右），# 哈希连接（左侧建表）。横条按对数刻度。'),
+    h('p.legend', null, '记号：⟳ 嵌套循环（左驱动右），# 哈希连接（左侧建表），⋈ 排序合并连接。横条按对数刻度。'),
     opt.rewrites.length ? [h('h3', null, '查询改写'), h('ul.notes', null, opt.rewrites.map((w) => h('li', null, w)))] : null,
     opt.rels.map((r) => [
       h('h3', null, `${r.table}${r.alias !== r.table ? ' ' + r.alias : ''} 的访问路径`, h('small', null, `${r.rows.toLocaleString('en-US')} 行，${r.blocks} 块；过滤后预计剩 ${fmtNum(r.estRows)} 行`)),
@@ -131,17 +133,21 @@ function exprTree(e: Expr): T {
     case 'sub': return { t: '子查询', v: e.kind === 'scalar' ? '取一个值' : (e.not ? 'NOT ' : '') + e.kind.toUpperCase(), c: [...(e.x ? [exprTree(e.x)] : []), selTree(e.q)], at };
   }
 }
-const selTree = (q: SelectStmt): T => ({
+const tailTree = (q: SelectStmt): T[] => [
+  ...(q.orderBy.length ? [{ t: '排序', v: 'ORDER BY', c: q.orderBy.map((o): T => ({ t: o.desc ? '降序' : '升序', c: [exprTree(o.e)] })) }] : []),
+  ...(q.limit !== undefined || q.offset ? [{ t: '限制行数', v: `${q.offset ? `跳过 ${q.offset}，` : ''}取 ${q.limit ?? '全部'}` }] : []),
+];
+const withTree = (q: SelectStmt): T[] => (q.ctes ?? []).map((c) => ({ t: 'WITH', v: c.name, c: [selTree(c.q)] }));
+const selTree = (q: SelectStmt): T => (q.set ? { t: '集合运算', v: q.set.op, at: [q.pos, q.end], c: [...withTree(q), selTree(q.set.l), selTree(q.set.r), ...tailTree(q)] } : {
   t: '查询', v: q.distinct ? 'SELECT DISTINCT' : 'SELECT', at: [q.pos, q.end], c: [
-    ...(q.ctes ?? []).map((c): T => ({ t: 'WITH', v: c.name, c: [selTree(c.q)] })),
+    ...withTree(q),
     ...(q.hints.length ? [{ t: '提示', v: q.hints.map((x) => `${x.name}(${x.args.join(' ')})`).join(' ') }] : []),
     { t: '输出列', c: q.items.map((i) => (i.alias ? { t: '别名', v: i.alias, c: [exprTree(i.e)] } : exprTree(i.e))) },
     { t: '来源', v: 'FROM', c: q.from.map((f): T => ({ t: JOIN[f.join], v: f.sub ? `内联视图 ${f.alias.startsWith('VW_') ? '' : f.alias}` : f.alias === f.name ? f.name : `${f.name} ${f.alias}`, at: [f.pos, f.end], c: [...(f.sub ? [selTree(f.sub)] : []), ...(f.on ? [{ t: '连接条件', v: 'ON', c: [exprTree(f.on)] }] : [])] })) },
     ...(q.where ? [{ t: '行过滤', v: 'WHERE', c: [exprTree(q.where)] }] : []),
     ...(q.groupBy.length ? [{ t: '分组', v: 'GROUP BY', c: q.groupBy.map(exprTree) }] : []),
     ...(q.having ? [{ t: '组过滤', v: 'HAVING', c: [exprTree(q.having)] }] : []),
-    ...(q.orderBy.length ? [{ t: '排序', v: 'ORDER BY', c: q.orderBy.map((o): T => ({ t: o.desc ? '降序' : '升序', c: [exprTree(o.e)] })) }] : []),
-    ...(q.limit !== undefined || q.offset ? [{ t: '限制行数', v: `${q.offset ? `跳过 ${q.offset}，` : ''}取 ${q.limit ?? '全部'}` }] : []),
+    ...tailTree(q),
   ],
 });
 const JOIN = { first: '主表', cross: '交叉连接', inner: '内连接', left: '左连接' };
@@ -190,6 +196,16 @@ export function resultTable(res: RunResult): HTMLElement {
   const num = res.columns.map((c) => c.type === 'NUMBER');
   const html = res.rows.slice(0, MAX).map((r) => `<tr>${r.map((v, i) => `<td${num[i] ? ' class="num"' : ''}>${v === null ? '<i class="nul">NULL</i>' : esc(v)}</td>`).join('')}</tr>`).join('');
   const t = h('table.res', { html: `<thead><tr>${res.columns.map((c, i) => `<th${num[i] ? ' class="num"' : ''}>${esc(c.name)}</th>`).join('')}</tr></thead><tbody>${html}</tbody>` });
-  return h('div.reswrap', null, t, res.affected > MAX ? h('p.msg', null, `共 ${res.affected} 行，只显示前 ${MAX} 行。`) : null);
+  const copy = async () => { try { await navigator.clipboard.writeText(toCsv(res.columns, res.rows, '\t')); toast(`已复制 ${res.rows.length} 行，可以直接粘贴进表格`); } catch { toast('浏览器不允许访问剪贴板，请改用导出', true); } };
+  const save = () => {
+    // 开头的 BOM 让中文 Excel 认出 UTF-8
+    const url = URL.createObjectURL(new Blob(['\ufeff' + toCsv(res.columns, res.rows)], { type: 'text/csv;charset=utf-8' }));
+    const a = h('a', { href: url, download: '查询结果.csv' });
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    if (res.affected > res.rows.length) toast(`结果共 ${res.affected} 行，只保留并导出了前 ${res.rows.length} 行`);
+  };
+  const acts = res.rows.length ? h('p.resacts', null, h('button.link', { onclick: copy }, '复制结果'), h('button.link', { onclick: save }, '导出 CSV')) : null;
+  return h('div.reswrap', null, acts, t, res.affected > MAX ? h('p.msg', null, `共 ${res.affected} 行，只显示前 ${MAX} 行。`) : null);
 }
 export function planLines(n: PlanNode): number { return [...walkPlan(n)].length; }

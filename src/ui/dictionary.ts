@@ -1,4 +1,4 @@
-import { cleanName, decodeText, inferCsv, type Database } from '../engine';
+import { cleanName, decodeText, inferCsv, quoteName, type Database } from '../engine';
 import { h, fill, toast } from './dom';
 import { mountTree } from './treeview';
 
@@ -32,9 +32,9 @@ export function dictionaryView(el: HTMLElement, db: Database, act: DictActions) 
       const chips = ixs.map((x) => h('tr', null,
         h('td', null, h('code', null, x.name), h('small', null, `(${x.columns.join(', ')})${x.primary ? ' 主键' : x.unique ? ' 唯一' : ''}`)),
         h('td.num', null, x.stats.height), h('td.num', null, x.stats.leafBlocks), h('td.num', null, x.stats.distinctKeys), h('td.num', { title: `越接近块数 ${t.pages.length} 越好，越接近行数 ${t.rowCount} 越差` }, x.stats.clustering),
-        h('td', null, h('button.link', { onclick: () => { const same = tree.dataset.ix === x.name && !tree.hidden; tree.hidden = same; tree.dataset.ix = x.name; if (!same) mountTree(tree, { root: x.tree.root, nodes: x.tree.nodes }); } }, '看树'), x.primary ? null : h('button.link', { onclick: () => act.exec(`DROP INDEX ${x.name}`) }, '删除'))));
+        h('td', null, h('button.link', { onclick: () => { const same = tree.dataset.ix === x.name && !tree.hidden; tree.hidden = same; tree.dataset.ix = x.name; if (!same) mountTree(tree, { root: x.tree.root, nodes: x.tree.nodes }); } }, '看树'), x.primary ? null : h('button.link', { onclick: () => act.exec(`DROP INDEX ${quoteName(x.name)}`) }, '删除'))));
       return h('section.table', null,
-        h('header', null, h('h2', null, t.name, h('small', null, t.comment)), h('button', { onclick: () => act.run(`SELECT * FROM ${t.name.toLowerCase()} FETCH FIRST 50 ROWS ONLY`) }, '看数据')),
+        h('header', null, h('h2', null, t.name, h('small', null, t.comment)), h('button', { onclick: () => act.run(`SELECT * FROM ${quoteName(t.name)} FETCH FIRST 50 ROWS ONLY`) }, '看数据')),
         h('p.meta', null, `${t.rowCount.toLocaleString('en-US')} 行，${t.pages.length} 个数据块`, t.stats ? `，平均行长 ${t.stats.avgRow} 字节` : '，还没有统计信息', t.stats?.histogram ? '，有直方图' : '', t.modified ? h('b.warn', null, `，统计之后改动了 ${t.modified} 行`) : null),
         h('table.mini', null, h('tr', null, h('th', null, '列'), h('th', null, '类型'), h('th', null, '不同值'), h('th', null, 'NULL'), h('th', null, '范围')),
           t.columns.map((c) => { const s = t.stats?.cols[c.name]; return h('tr', null, h('td', null, h('code', null, c.name), pk.includes(c.name) ? h('span.tag', null, '主键') : null, h('small', null, c.comment ?? '')), h('td', null, c.type + (c.type === 'VARCHAR2' ? `(${c.size})` : ''), c.notNull ? h('small', null, '非空') : null), h('td.num', null, s?.ndv ?? '—'), h('td.num', null, s?.nulls ?? '—'), h('td', null, s && s.min !== null ? `${s.min} ～ ${s.max}` : '—')); })),

@@ -3,7 +3,7 @@
  * 用法：npm run build && npm run e2e [截图目录]
  * 默认使用系统里的 Chrome；也可以用环境变量 CHROME 指定可执行文件。
  */
-import { existsSync, mkdirSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { chromium } from 'playwright-core';
@@ -66,6 +66,22 @@ await run('SELECT * FROM t1');
 await end();
 ok((await page.locator('table.res tbody tr').count()) === 2, '刷新后数据仍在（IndexedDB）');
 
+await run('SELECT deptno FROM dept MINUS SELECT deptno FROM emp');
+await end();
+ok((await text('table.res tbody')).trim() === '80' && /MINUS HASH/.test(await text('.planview')), '集合运算：画出计划并得到差集');
+await tab('语法树');
+ok(/集合运算/.test(await text('.ast')), '集合运算的语法树');
+await tab('算子');
+await run('SELECT /*+ LEADING(d e) USE_MERGE(e) */ d.dname, e.ename FROM dept d JOIN emp e ON e.deptno = d.deptno');
+await page.getByLabel('播放进度').fill('1600');
+await page.locator('.plan .node.op-MERGE_JOIN').click();
+ok(/两侧指针/.test(await text('.panel')), '合并连接显示两侧指针');
+await shot('17-合并连接');
+const [dl] = await Promise.all([page.waitForEvent('download'), page.getByRole('button', { name: '导出 CSV' }).click()]);
+ok(/DNAME,ENAME/.test(readFileSync(await dl.path(), 'utf8')), '结果导出为 CSV');
+await page.getByLabel('运行历史').selectOption({ index: 2 });
+ok(/MINUS/.test(await text('.bench .cm-content')), '从历史里取回 SQL');
+
 await view('计划对比');
 await page.getByRole('button', { name: '开始赛跑' }).click();
 await page.waitForSelector('.verdict', { timeout: 15000 });
@@ -90,7 +106,7 @@ await view('读计划');
 ok(/隐式类型转换/.test(await text('.finds')) && (await page.locator('.xplan .node').count()) === 8, '读计划：示例画出 8 个节点并给出点评');
 await shot('16-读计划');
 await page.getByRole('button', { name: '取解剖台最近的计划' }).click();
-ok(/T1/.test(await text('.xplan .planview')), '读计划：可接收解剖台的计划');
+ok(/MERGE JOIN/.test(await text('.xplan .planview')), '读计划：可接收解剖台的计划');
 
 await view('数据字典');
 await page.getByLabel('选择 CSV 文件').setInputFiles({ name: '城市.csv', mimeType: 'text/csv', buffer: Buffer.from([0xb3, 0xc7, 0xca, 0xd0, 0x2c, 0x6e, 0x0a, 0xb1, 0xb1, 0xbe, 0xa9, 0x2c, 0x31, 0x0a]) });

@@ -6,7 +6,7 @@ import { Prec, StateEffect, StateField } from '@codemirror/state';
 import { Decoration, EditorView, keymap, type DecorationSet } from '@codemirror/view';
 import { tags as T } from '@lezer/highlight';
 import { basicSetup } from 'codemirror';
-import { FUNCTION_NAMES, RESERVED, type Database } from '../engine';
+import { FUNCTION_NAMES, quoteName, RESERVED, type Database } from '../engine';
 
 const setMark = StateEffect.define<{ from: number; to: number; cls: string } | null>();
 const markField = StateField.define<DecorationSet>({
@@ -36,8 +36,8 @@ export function createEditor(parent: HTMLElement, doc: string, db: () => Databas
     if (!w && !ctx.explicit) return null;
     const d = db();
     const opts = [
-      ...[...d.tables.values()].map((t) => ({ label: t.name.toLowerCase(), type: 'class', detail: t.comment || '表', boost: 2 })),
-      ...[...new Map([...d.tables.values()].flatMap((t) => t.columns.map((c) => [c.name, { label: c.name.toLowerCase(), type: 'property', detail: `${t.name} ${c.comment ?? ''}`, boost: 1 }] as const))).values()],
+      ...[...d.tables.values()].map((t) => ({ label: t.name.toLowerCase(), apply: quoteName(t.name), type: 'class', detail: t.comment || '表', boost: 2 })),
+      ...[...new Map([...d.tables.values()].flatMap((t) => t.columns.map((c) => [c.name, { label: c.name.toLowerCase(), apply: quoteName(c.name), type: 'property', detail: `${t.name} ${c.comment ?? ''}`, boost: 1 }] as const))).values()],
       ...[...RESERVED].map((k) => ({ label: k, type: 'keyword' })),
       ...FUNCTION_NAMES.map((f) => ({ label: f, type: 'function' })),
     ];

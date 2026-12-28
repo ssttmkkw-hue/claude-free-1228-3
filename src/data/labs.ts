@@ -82,6 +82,24 @@ export const LABS: Lab[] = [
       { text: '查一位客户的订单，外层只有 1 行。', sql: 'SELECT c.name, o.order_id, o.amount\nFROM   customers c\nJOIN   orders o ON o.customer_id = c.customer_id\nWHERE  c.customer_id = 7', tab: 'opt', check: (r) => has(r, 'NESTED LOOPS'), after: '外层 1 行，内层沿索引找几行，嵌套循环几乎不花力气。' },
       { text: '去掉条件，统计每个城市的销售额。', sql: 'SELECT c.city, COUNT(*) 订单数, SUM(o.amount) 销售额\nFROM   customers c\nJOIN   orders o ON o.customer_id = c.customer_id\nGROUP  BY c.city\nORDER  BY 销售额 DESC', tab: 'op', check: (r) => has(r, 'HASH JOIN'), after: '两边都要读全。哈希连接把较小的客户表装进哈希表，订单表只扫一遍，逐行探测。' },
       { text: '强制用嵌套循环跑同样的连接，两边对比一下。', compare: ['SELECT c.city, SUM(o.amount)\nFROM customers c JOIN orders o ON o.customer_id = c.customer_id\nGROUP BY c.city', 'SELECT /*+ LEADING(c o) USE_NL(o) INDEX(o) */ c.city, SUM(o.amount)\nFROM customers c JOIN orders o ON o.customer_id = c.customer_id\nGROUP BY c.city'], after: '嵌套循环要对几百位客户各查一次索引、再随机回表几千次。小驱动表加高选择性索引时它最快，大批量时该让位给哈希连接。' },
+      { text: '还有第三种：排序合并连接。订单和明细的主键都以 ORDER_ID 打头，两个索引天然有序。打开「算子」面板，看两侧指针轮流前进。', sql: 'SELECT /*+ LEADING(o) USE_MERGE(i) INDEX(o pk_orders) INDEX(i pk_order_items) */\n       o.order_id, i.line_no\nFROM   orders o\nJOIN   order_items i ON i.order_id = o.order_id\nWHERE  o.order_id <= 60', tab: 'op', check: (r) => has(r, 'MERGE JOIN') && !has(r, 'SORT JOIN'), after: '像拉拉链一样，谁的键小谁前进，两边各走一遍，不建哈希表也不排序。右边一超过 60 就提前收工。要是输入本来无序，就得先各自排序，那时通常不如哈希连接。' },
+    ],
+  },
+  {
+    id: 'funcidx', title: '改不了 SQL 时：函数索引', goal: '让索引直接存函数算好的结果，并知道它的限制。', setup: ['drop index idx_lab_month'],
+    steps: [
+      { text: '报表系统写死了这条 SQL，你没法改它。先看看现状。', sql: "SELECT COUNT(*), SUM(amount) FROM orders\nWHERE  TO_CHAR(order_date, 'YYYY-MM') = '2024-06'", tab: 'opt', check: (r) => has(r, 'TABLE ACCESS FULL', 'ORDERS'), after: '128 次逻辑读。估算行数也不靠谱：列被函数包住以后，优化器没有统计信息可用，只能按 1% 瞎猜。' },
+      { text: '给函数的结果建索引。', sql: "CREATE INDEX idx_lab_month\nON orders (TO_CHAR(order_date, 'YYYY-MM'))", check: (r) => r.stmt.k === 'createIndex', after: '建索引时对每一行都算一次 TO_CHAR，把结果排好序存进叶子。以后每次修改数据，也要多算一次。' },
+      { text: '原样再跑一遍，看看索引树里存的是什么。', sql: "SELECT COUNT(*), SUM(amount) FROM orders\nWHERE  TO_CHAR(order_date, 'YYYY-MM') = '2024-06'", tab: 'tree', check: (r) => has(r, 'INDEX RANGE SCAN', 'IDX_LAB_MONTH') && r.logical < 40, after: '叶子里的键就是 2024-06 这样的字符串，可以直接定位。索引还顺带提供了统计信息，估算行数也准了。' },
+      { text: '换个格式，只按年份查，还能用上吗？', sql: "SELECT COUNT(*) FROM orders\nWHERE  TO_CHAR(order_date, 'YYYY') = '2024'", tab: 'opt', check: (r) => has(r, 'TABLE ACCESS FULL', 'ORDERS') && !!r.opt?.rels[0].notes.length, after: '用不上。函数索引只认写法完全一致的表达式，差一个参数都不行。所以能改 SQL 时，优先改写成日期范围，普通索引就够用，也更灵活。' },
+    ],
+  },
+  {
+    id: 'sets', title: 'UNION 还是 UNION ALL', goal: '看清集合运算各自多做了什么。',
+    steps: [
+      { text: '把客户所在城市和部门所在城市拼成一列。', sql: 'SELECT city FROM customers\nUNION ALL\nSELECT loc FROM dept', tab: 'op', check: (r) => has(r, 'UNION-ALL') && !has(r, 'HASH UNIQUE'), after: '一个查询跑完再跑下一个，结果首尾相接，共 408 行，重复的也都在。' },
+      { text: '去掉 ALL 再看。', sql: 'SELECT city FROM customers\nUNION\nSELECT loc FROM dept', tab: 'op', check: (r) => has(r, 'HASH UNIQUE') && has(r, 'UNION-ALL'), after: '计划树上多了一个去重节点，每一行都要拿去和见过的值比对。明知不会重复时，写 UNION ALL 可以省掉这一步。' },
+      { text: '求差集：哪些部门一个人都没有？', sql: 'SELECT deptno FROM dept\nMINUS\nSELECT deptno FROM emp', tab: 'op', check: (r) => has(r, 'MINUS HASH') && r.rows.length === 1, after: '员工表里有几个人的 DEPTNO 是 NULL，MINUS 照样得到正确答案。换成 NOT IN 会一行都查不到，因为集合运算把两个 NULL 视为相同，而 = 不会。' },
     ],
   },
   {
@@ -108,6 +126,10 @@ export const EXAMPLES: { group: string; title: string; sql: string }[] = [
   { group: '子查询与窗口', title: '半连接：退过款的客户', sql: "SELECT c.name, c.city\nFROM   customers c\nWHERE  c.customer_id IN (SELECT o.customer_id\n                         FROM   orders o\n                         WHERE  o.status = '退款中')" },
   { group: '子查询与窗口', title: 'NOT IN 碰上 NULL', sql: '-- 明明有空部门，却一行都查不到：子查询里混进了 NULL\n-- 把 NOT IN 换成 NOT EXISTS 再试试\nSELECT * FROM dept\nWHERE  deptno NOT IN (SELECT deptno FROM emp)' },
   { group: '子查询与窗口', title: '相关子查询：高于部门平均', sql: 'SELECT e.ename, e.deptno, e.sal\nFROM   emp e\nWHERE  e.sal > 1.8 * (SELECT AVG(x.sal)\n                      FROM   emp x\n                      WHERE  x.deptno = e.deptno)' },
+  { group: '集合运算', title: '没有员工的部门（MINUS）', sql: 'SELECT deptno FROM dept\nMINUS\nSELECT deptno FROM emp' },
+  { group: '集合运算', title: '明细加合计（UNION ALL）', sql: "SELECT d.dname 部门, SUM(e.sal) 月薪合计\nFROM   emp e\nJOIN   dept d ON d.deptno = e.deptno\nGROUP  BY d.dname\nUNION ALL\nSELECT '全公司', SUM(sal) FROM emp\nORDER  BY 月薪合计" },
+  { group: '优化器', title: '函数索引：按手机尾号查', sql: "CREATE INDEX idx_phone_tail ON customers (SUBSTR(phone, -4));\nSELECT name, phone FROM customers WHERE SUBSTR(phone, -4) = '9734';" },
+  { group: '优化器', title: '排序合并连接', sql: 'SELECT /*+ LEADING(d e) USE_MERGE(e) */ d.dname, e.ename\nFROM   dept d\nJOIN   emp e ON e.deptno = d.deptno' },
   { group: '优化器', title: '倾斜列：状态 = 退款中', sql: "-- 先看估算偏差，再执行下一行收集直方图，然后重跑\n-- ANALYZE TABLE orders COMPUTE STATISTICS FOR ALL COLUMNS\nSELECT * FROM orders WHERE status = '退款中'" },
   { group: '优化器', title: '强制哈希连接', sql: 'SELECT /*+ LEADING(d e) USE_HASH(e) */ d.dname, e.ename\nFROM   dept d\nJOIN   emp e ON e.deptno = d.deptno\nWHERE  d.deptno = 60' },
   { group: '修改数据', title: '建表、建索引、插入', sql: "CREATE TABLE notes (\n  id    NUMBER PRIMARY KEY,\n  title VARCHAR2(40) NOT NULL,\n  score NUMBER\n);\nCREATE INDEX idx_notes_score ON notes (score) FANOUT 4;\nINSERT INTO notes VALUES (1,'甲',90),(2,'乙',75),(3,'丙',88),(4,'丁',60),(5,'戊',99);" },

@@ -4,7 +4,7 @@ import { fill, h, toast } from './dom';
 import { PlanView } from './planview';
 import { Replay } from './replay';
 
-const MODES: [string, string, PlanOptions][] = [['auto', '由优化器决定', {}], ['noidx', '忽略所有索引', { noIndex: true }], ['nl', '只用嵌套循环', { join: 'nl' }], ['hash', '优先哈希连接', { join: 'hash' }]];
+const MODES: [string, string, PlanOptions][] = [['auto', '由优化器决定', {}], ['noidx', '忽略所有索引', { noIndex: true }], ['nl', '只用嵌套循环', { join: 'nl' }], ['hash', '优先哈希连接', { join: 'hash' }], ['merge', '优先合并连接', { join: 'merge' }]];
 interface Side { ed: Editor; mode: HTMLSelectElement; view: PlanView; el: HTMLElement; prog: HTMLElement; res?: RunResult; rp?: Replay; cum?: Float64Array }
 
 /** 两套计划并排：各用一个全新的空缓冲池，互不影响，也不打扰主缓冲池。 */

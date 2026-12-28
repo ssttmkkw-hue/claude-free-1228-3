@@ -26,9 +26,9 @@ npm run build      # 产物是 dist/index.html，单个文件，可放到任何�
 ## 怎么玩
 
 1. 打开后会自动演示一条连接加分组的查询。看计划树上的行数怎样涨起来，下面的数据块怎样一格格变色。
-2. 左侧「引导实验」有 8 个小实验，每个几分钟。跑出预期结果会自动打勾，并解释刚才看到了什么。
-3. 往下是「慢查询闯关」的 8 关：在读取次数预算内调优，结果还必须和原来一致。关卡在沙盒里进行，不影响你自己的数据。
-4. 自己写 SQL，按 `Ctrl/⌘ + Enter` 运行。编辑器里有多条语句时，运行光标所在的那条。
+2. 左侧「引导实验」有 10 个小实验，每个几分钟。跑出预期结果会自动打勾，并解释刚才看到了什么。
+3. 往下是「慢查询闯关」的 9 关：在读取次数预算内调优，结果还必须和原来一致。关卡在沙盒里进行，不影响你自己的数据。
+4. 自己写 SQL，按 `Ctrl/⌘ + Enter` 运行。编辑器里有多条语句时，运行光标所在的那条。最近 30 次运行可以从「历史…」取回，结果可以复制或导出成 CSV。
 5. 用播放条控制节奏：空格播放或暂停，`←` `→` 单步。单步可以按“每个动作”“每次读块”或“每行结果”走。
 
 颜色含义：**红色是物理读**（从磁盘读入），**蓝色是逻辑读**（缓冲池命中），**橙色是正在动的地方**。
@@ -59,25 +59,33 @@ SELECT * FROM orders ORDER BY order_date DESC FETCH FIRST 5 ROWS ONLY;
 -- 用提示强迫优化器换一种走法
 SELECT /*+ LEADING(d e) USE_NL(e) INDEX(e) */ d.dname, e.ename
 FROM dept d JOIN emp e ON e.deptno = d.deptno;
+
+-- 改不了 SQL？让索引直接存函数的结果（用「全部运行」）
+CREATE INDEX idx_month ON orders (TO_CHAR(order_date, 'YYYY-MM'));
+SELECT COUNT(*) FROM orders WHERE TO_CHAR(order_date, 'YYYY-MM') = '2024-06';
+
+-- 集合运算：哪些部门一个人都没有
+SELECT deptno FROM dept MINUS SELECT deptno FROM emp;
 ```
 
 ## 已实现
 
 **SQL**
 - 查询：`SELECT [DISTINCT]`、`WHERE`、`INNER / LEFT / CROSS JOIN`、`GROUP BY`、`HAVING`、`ORDER BY … NULLS FIRST/LAST`、`FETCH FIRST`、`OFFSET`、`LIMIT`、`ROWNUM <= n`、`EXPLAIN PLAN FOR`
+- 集合运算：`UNION`、`UNION ALL`、`INTERSECT`、`MINUS`（或 `EXCEPT`），从左到右结合，可用括号改变次序
 - 子查询：`IN`、`EXISTS`、标量子查询（可关联外层）、`FROM` 里的内联视图、`WITH`
 - 窗口函数：`ROW_NUMBER`、`RANK`、`DENSE_RANK`、`NTILE`、`LAG`、`LEAD`、`FIRST_VALUE`、`LAST_VALUE` 和各聚合函数的 `OVER (PARTITION BY … ORDER BY … ROWS …)`
 - 修改：`INSERT`（可多行，也可 `INSERT … SELECT`）、`UPDATE`、`DELETE`，出错时整条语句回滚
-- 定义：`CREATE TABLE`（主键、唯一、非空）、`CREATE [UNIQUE] INDEX`（可复合）、`DROP`、`ANALYZE TABLE … [FOR ALL COLUMNS]`、`ALTER SYSTEM FLUSH BUFFER_CACHE`
+- 定义：`CREATE TABLE`（主键、唯一、非空）、`CREATE [UNIQUE] INDEX`（可复合，也可以是函数索引）、`DROP`、`ANALYZE TABLE … [FOR ALL COLUMNS]`、`ALTER SYSTEM FLUSH BUFFER_CACHE`
 - 表达式：三值逻辑、`CASE`、`LIKE`、`IN`、`BETWEEN`、日期运算和三十多个常用函数；空串等同 NULL
 - 报错定位到行列，附 ORA 编号和中文修改建议，能识别拼错的关键字和中文标点
 
 **引擎**
 - 1 KB 页式存储，LRU 缓冲池，区分逻辑读和物理读，脏块淘汰时写回
 - 真实的 B+ 树：批量建树、插入、对半分裂与 90-10 分裂、删除、正反向范围扫描
-- 算子：全表扫描、索引唯一 / 范围 / 全 / IN 列表扫描、回表、嵌套循环、哈希连接、过滤、排序、Top-N 排序、哈希分组、去重、提前停止
-- 代价优化器：连接顺序枚举、选择率估算、聚簇因子、覆盖索引、借索引免排序、谓词下推、外连接消除、子查询展开（半连接、反连接，正确处理 `NOT IN` 遇到 NULL）、可选直方图
-- Oracle 风格提示：`FULL`、`INDEX`、`NO_INDEX`、`USE_NL`、`USE_HASH`、`LEADING`、`NO_UNNEST`
+- 算子：全表扫描、索引唯一 / 范围 / 全 / IN 列表扫描、回表、嵌套循环、哈希连接、排序合并连接、集合运算、过滤、排序、Top-N 排序、哈希分组、去重、提前停止
+- 代价优化器：连接顺序枚举、选择率估算、聚簇因子、覆盖索引、函数索引（按表达式匹配，并为它收集统计信息）、借索引免排序、谓词下推、外连接消除、子查询展开（半连接、反连接，正确处理 `NOT IN` 遇到 NULL）、可选直方图
+- Oracle 风格提示：`FULL`、`INDEX`、`NO_INDEX`、`USE_NL`、`USE_HASH`、`USE_MERGE`、`LEADING`、`NO_UNNEST`
 
 **事务**（在独立的「事务实验室」里）
 - 多版本读：SCN 快照，沿 UNDO 链找旧版本；读不加锁，写加行锁
@@ -97,7 +105,9 @@ FROM dept d JOIN emp e ON e.deptno = d.deptno;
 - 代价公式是简化版，常数写在 [`src/engine/plan.ts`](src/engine/plan.ts)，「优化器」面板底部也有说明
 - `CREATE INDEX … FANOUT n` 是这里特有的写法，用来指定每个节点最多几个键，方便观察分裂
 - 解剖台里每条语句自动提交，事务只在「事务实验室」里模拟
-- 暂不支持 `UNION`、`CONNECT BY` 和函数索引
+- `NUMBER(p, s)` 的精度只解析、不生效，数字按双精度浮点保存
+- 排序合并连接只用于内连接的等值条件
+- 暂不支持 `RIGHT / FULL JOIN`、`CONNECT BY`、`MERGE` 和降序索引
 
 ## 测试
 
@@ -107,7 +117,7 @@ FUZZ=400 npm test  # 加大随机量
 npm run build && npm run e2e   # 用本机 Chrome 走一遍界面
 ```
 
-对照测试会随机生成表、索引和查询，同一条 SQL 分别交给本引擎和 Node 自带的 SQLite。每条查询还会强制换用多种执行计划各跑一遍，所有结果都必须一致。
+对照测试会随机生成表、索引和查询，同一条 SQL 分别交给本引擎和 Node 自带的 SQLite，覆盖连接、子查询、窗口函数和集合运算。每条查询还会强制换用多种执行计划各跑一遍，所有结果都必须一致。
 
 ## 代码结构
 
@@ -125,5 +135,5 @@ tests/        测试
 
 ## 后续计划
 
-- `UNION`、排序合并连接、函数索引
+- `RIGHT / FULL JOIN`、层次查询
 - 重做日志与崩溃恢复动画

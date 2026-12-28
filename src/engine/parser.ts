@@ -1,5 +1,5 @@
 import type { Expr, Hint, OrderItem, SelectItem, SelectStmt, Stmt, TableRef } from './ast';
-import { AGGS, type FrameEdge, type Window } from './ast';
+import { AGGS, exprText, type FrameEdge, type SetOpName, type Window } from './ast';
 import { lex, RESERVED, type Token } from './lexer';
 import { SqlError, suggest, type Column, type ColType } from './types';
 
@@ -75,7 +75,7 @@ export class Parser {
 
   private trailing(): never {
     const t = this.t;
-    const s = t.type === 'ident' ? suggest(t.text, ['WHERE', 'GROUP', 'ORDER', 'HAVING', 'JOIN', 'LEFT', 'INNER', 'LIMIT', 'FETCH', 'AND', 'OR', 'ON']) : undefined;
+    const s = t.type === 'ident' ? suggest(t.text, ['WHERE', 'GROUP', 'ORDER', 'HAVING', 'JOIN', 'LEFT', 'INNER', 'LIMIT', 'FETCH', 'AND', 'OR', 'ON', 'UNION', 'INTERSECT', 'MINUS']) : undefined;
     if (s) this.fail(`看不懂${this.show(t)}`, `你是不是想写 ${s}？`);
     if (this.is('WHERE', 'GROUP', 'HAVING', 'ORDER', 'JOIN', 'LEFT', 'INNER', 'FROM'))
       this.fail(`${t.text} 出现的位置不对`, '子句顺序是：SELECT → FROM → JOIN → WHERE → GROUP BY → HAVING → ORDER BY → FETCH FIRST。');
@@ -86,7 +86,7 @@ export class Parser {
     const t = this.t;
     const pos = t.pos;
     const done = <T extends object>(s: T) => ({ ...s, pos, end: this.prev.end });
-    if (this.is('SELECT', 'WITH')) return this.query();
+    if (this.is('SELECT', 'WITH') || (this.is('(') && ['SELECT', '('].includes(this.peek().text))) return this.query();
     if (this.eat('EXPLAIN')) {
       if (this.eat('PLAN')) this.expect('FOR');
       if (!this.is('SELECT', 'WITH')) this.fail('EXPLAIN PLAN 目前只支持 SELECT');
@@ -149,7 +149,7 @@ export class Parser {
 
   /** 可以带 WITH 的查询。 */
   private query(): SelectStmt {
-    if (!this.is('WITH')) return this.select();
+    if (!this.is('WITH')) return this.compound();
     const pos = this.t.pos;
     this.i++;
     const ctes: NonNullable<SelectStmt['ctes']> = [];
@@ -164,8 +164,47 @@ export class Parser {
       this.expect(')');
       ctes.push({ name: n.text, cols, q });
     } while (this.eat(','));
-    if (!this.is('SELECT')) this.fail(`WITH 子句之后应为 SELECT，却遇到${this.show(this.t)}`, '多个 WITH 子查询之间用逗号分隔，最后一个后面不要加逗号。', 'ORA-00928');
-    return { ...this.select(), ctes, pos };
+    if (!this.is('SELECT', '(')) this.fail(`WITH 子句之后应为 SELECT，却遇到${this.show(this.t)}`, '多个 WITH 子查询之间用逗号分隔，最后一个后面不要加逗号。', 'ORA-00928');
+    const body = this.compound();
+    // WITH 后面整个是一对括号，括号里又带着自己的 WITH：两层都要保留，内层同名的优先
+    return { ...body, ctes: [...ctes, ...(body.ctes ?? [])], pos };
+  }
+
+  /** 用 UNION、INTERSECT、MINUS 连起来的若干查询。它们优先级相同，从左到右结合，与 Oracle 一致。 */
+  private compound(): SelectStmt {
+    const pos = this.t.pos;
+    let paren = this.is('(');
+    let q = this.operand();
+    for (;;) {
+      const t = this.t;
+      if (!this.is('UNION', 'INTERSECT', 'MINUS', 'EXCEPT')) break;
+      this.i++;
+      const all = this.eat('ALL');
+      if (all && t.text !== 'UNION') this.fail(`暂不支持 ${t.text} ALL`, `去掉 ALL。${t.text} 的结果总是去重的。`, 'ORA-00933', this.prev);
+      if (this.eat('DISTINCT')) { /* UNION DISTINCT 就是 UNION */ }
+      if (!this.is('SELECT', '(')) this.fail(`${t.text}${all ? ' ALL' : ''} 后面应为 SELECT，却遇到${this.show(this.t)}`, '集合运算的两边都是完整的查询。', 'ORA-00928');
+      const op: SetOpName = t.text === 'EXCEPT' ? 'MINUS' : all ? 'UNION ALL' : (t.text as SetOpName);
+      const r = this.operand();
+      q = { k: 'select', set: { op, l: q, r, pos: t.pos, end: all ? t.end + 4 : t.end }, distinct: false, items: [], from: [], groupBy: [], orderBy: [], hints: [], pos, end: this.prev.end };
+      paren = false;
+    }
+    const tail = this.tail();
+    if (tail.orderBy.length || tail.limit !== undefined || tail.offset !== undefined) {
+      if (paren) this.fail('ORDER BY 和行数限制要写在括号里面', '或者去掉这对括号。', 'ORA-00933', this.prev);
+      q = { ...q, ...tail, end: this.prev.end };
+      if (this.is('UNION', 'INTERSECT', 'MINUS', 'EXCEPT')) this.fail(`ORDER BY 和行数限制不能写在 ${this.t.text} 前面`, '它们作用于合并后的结果，写在最后一个查询后面即可；只想限制这一段，就用括号把它包起来。');
+    }
+    if (this.is('WHERE')) this.trailing();
+    return q;
+  }
+  private operand(): SelectStmt {
+    if (!this.is('(')) return this.select();
+    const pos = this.t.pos;
+    this.i++;
+    if (!this.is('SELECT', 'WITH', '(')) this.fail(`括号里应当是一个查询，却遇到${this.show(this.t)}`, '', 'ORA-00928');
+    const q = this.query();
+    this.expect(')', '括号里的查询');
+    return { ...q, pos, end: this.prev.end };
   }
   /** 括号里的子查询；左括号已经吃掉。 */
   private subquery(): { q: SelectStmt; text: string } {
@@ -187,9 +226,12 @@ export class Parser {
       items.push(this.selectItem());
     } while (this.eat(','));
     if (this.t.type === 'str') this.fail('列别名不能用单引号', '去掉引号，或改成双引号。', 'ORA-00923');
-    this.expect('FROM');
-    const from: TableRef[] = [this.tableRef('first')];
-    for (;;) {
+    // 没有 FROM 等于 FROM dual（Oracle 23ai 起支持）
+    const bare = this.atEnd() || this.is(';', ')', 'UNION', 'INTERSECT', 'MINUS', 'EXCEPT', 'ORDER', 'LIMIT', 'OFFSET', 'FETCH');
+    const from: TableRef[] = [];
+    if (bare) from.push({ name: 'DUAL', alias: 'DUAL', join: 'first', pos: this.prev.pos, end: this.prev.end });
+    else { this.expect('FROM'); from.push(this.tableRef('first')); }
+    while (!bare) {
       if (this.eat(',')) { from.push(this.tableRef('cross')); continue; }
       if (this.is('RIGHT', 'FULL')) this.fail(`暂不支持 ${this.t.text} JOIN`, '把两张表对调，改写成 LEFT JOIN 即可得到同样的结果。');
       if (this.eat('CROSS')) { this.expect('JOIN'); from.push(this.tableRef('cross')); continue; }
@@ -212,8 +254,11 @@ export class Parser {
     }
     const having = this.eat('HAVING') ? this.expr() : undefined;
     if (having && this.is('GROUP')) this.fail('GROUP BY 要写在 HAVING 前面', '先分组，再用 HAVING 过滤分组。');
+    return { k: 'select', distinct, items, from, where, groupBy, having, orderBy: [], hints, pos, end: this.prev.end };
+  }
+  /** 查询的收尾部分：ORDER BY 与行数限制。 */
+  private tail(): Pick<SelectStmt, 'orderBy' | 'limit' | 'offset'> {
     const orderBy = this.is('ORDER') ? this.orderList() : [];
-    if (this.is('WHERE')) this.trailing();
     let limit: number | undefined;
     let offset: number | undefined;
     if (this.eat('LIMIT')) {
@@ -228,7 +273,7 @@ export class Parser {
         this.expect('ONLY');
       }
     }
-    return { k: 'select', distinct, items, from, where, groupBy, having, orderBy, limit, offset, hints, pos, end: this.prev.end };
+    return { orderBy, limit, offset };
   }
 
   private orderList(): OrderItem[] {
@@ -281,6 +326,8 @@ export class Parser {
       const near = this.t.raw[0] !== '"' && suggest(this.t.text, ['WHERE', 'GROUP', 'ORDER', 'HAVING', 'INNER', 'JOIN']);
       // 「FROM emp WHER sal > 1」：WHER 后面还跟着东西，多半是关键字拼错
       if (near && this.t.text.length > 3 && !['eof', 'kw', 'op'].includes(this.peek().type)) this.fail(`看不懂${this.show(this.t)}`, `你是不是想写 ${near}？`);
+      const setOp = this.t.raw[0] !== '"' && ['SELECT', 'ALL'].includes(this.peek().text) && suggest(this.t.text, ['UNION', 'INTERSECT', 'MINUS', 'EXCEPT']);
+      if (setOp) this.fail(`看不懂${this.show(this.t)}`, `你是不是想写 ${setOp}？`);
       if (near && near !== 'JOIN' && this.peek().text === 'BY') this.fail(`看不懂${this.show(this.t)}`, `你是不是想写 ${near}？`);
       alias = this.ident('表别名').text;
     }
@@ -296,7 +343,7 @@ export class Parser {
       do { const c = this.ident('列名'); cols.push({ name: c.text, pos: c.pos, end: c.end }); } while (this.eat(','));
       this.expect(')');
     }
-    if (this.is('SELECT', 'WITH')) return { k: 'insert' as const, table: t.text, tpos: t.pos, cols, rows: [], q: this.query() };
+    if (this.is('SELECT', 'WITH', '(')) return { k: 'insert' as const, table: t.text, tpos: t.pos, cols, rows: [], q: this.query() };
     this.expect('VALUES');
     const rows: Expr[][] = [];
     do {
@@ -380,11 +427,11 @@ export class Parser {
     this.expect('ON');
     const t = this.ident('表名');
     this.expect('(');
-    const cols: { name: string; pos: number; end: number }[] = [];
+    const cols: { name: string; e?: Expr; pos: number; end: number }[] = [];
     do {
-      const c = this.ident('列名');
-      if (this.is('(')) this.fail('暂不支持函数索引', '索引列只能直接写列名。', 'ORA-00904', c);
-      cols.push({ name: c.text, pos: c.pos, end: c.end });
+      const e = this.add();
+      cols.push({ name: e.k === 'col' ? e.name : exprText(e), e: e.k === 'col' ? undefined : e, pos: e.pos, end: e.end });
+      if (this.is('DESC')) this.fail('暂不支持降序索引', '去掉 DESC。叶子链表是双向的，普通索引也能反向扫描。');
       this.eat('ASC');
     } while (this.eat(','));
     this.expect(')');

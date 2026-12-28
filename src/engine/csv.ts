@@ -61,3 +61,9 @@ export function inferCsv(text: string): { columns: Column[]; rows: Row[] } {
 export function decodeText(buf: ArrayBuffer | Uint8Array): string {
   try { return new TextDecoder('utf-8', { fatal: true }).decode(buf); } catch { return new TextDecoder('gb18030').decode(buf); }
 }
+
+/** 写成 CSV：含分隔符、引号、换行或首尾空白的格子加引号，NULL 留空。 */
+export function toCsv(columns: { name: string }[], rows: Row[], sep = ','): string {
+  const cell = (v: Value) => { const s = v === null ? '' : String(v); return s.includes(sep) || /["\r\n]|^\s|\s$/.test(s) ? `"${s.replace(/"/g, '""')}"` : s; };
+  return [columns.map((c) => c.name), ...rows].map((r) => r.map(cell).join(sep)).join('\r\n') + '\r\n';
+}

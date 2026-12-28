@@ -24,8 +24,11 @@ export interface TableRef { name: string; alias: string; join: 'first' | 'cross'
 export interface OrderItem { e: Expr; desc: boolean; nullsFirst?: boolean }
 export interface Hint { name: string; args: string[] }
 
+export type SetOpName = 'UNION' | 'UNION ALL' | 'INTERSECT' | 'MINUS';
 export interface SelectStmt {
   k: 'select';
+  /** 集合运算。有它时 items / from 等为空，只有 ORDER BY、行数限制和 WITH 属于这一层 */
+  set?: { op: SetOpName; l: SelectStmt; r: SelectStmt; pos: number; end: number };
   ctes?: { name: string; cols?: string[]; q: SelectStmt }[];
   distinct: boolean;
   items: SelectItem[];
@@ -47,7 +50,7 @@ export type Stmt =
   | { k: 'delete'; from: TableRef; where?: Expr; hints: Hint[]; pos: number; end: number }
   | { k: 'update'; from: TableRef; sets: { col: string; e: Expr; pos: number; end: number }[]; where?: Expr; hints: Hint[]; pos: number; end: number }
   | { k: 'createTable'; name: string; cols: Column[]; pk?: string[]; uniques: string[][]; pos: number; end: number }
-  | { k: 'createIndex'; name: string; table: string; tpos: number; cols: { name: string; pos: number; end: number }[]; unique: boolean; fanout?: number; pos: number; end: number }
+  | { k: 'createIndex'; name: string; table: string; tpos: number; cols: { name: string; /** 函数索引的表达式；普通列没有 */ e?: Expr; pos: number; end: number }[]; unique: boolean; fanout?: number; pos: number; end: number }
   | { k: 'dropTable' | 'dropIndex'; name: string; pos: number; end: number }
   | { k: 'analyze'; table?: string; histogram: boolean; pos: number; end: number }
   | { k: 'flush'; pos: number; end: number };

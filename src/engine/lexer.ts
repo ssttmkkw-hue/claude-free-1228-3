@@ -14,7 +14,7 @@ export interface Token {
 export const RESERVED = new Set(
   `SELECT FROM WHERE GROUP BY HAVING ORDER INNER LEFT RIGHT FULL OUTER CROSS JOIN ON AS AND OR NOT IN IS NULL LIKE BETWEEN
   CASE WHEN THEN ELSE END DISTINCT INSERT INTO VALUES CREATE TABLE UNIQUE INDEX DROP DELETE UPDATE SET
-  LIMIT OFFSET FETCH UNION ALL EXISTS WITH ASC DESC`.split(/\s+/),
+  LIMIT OFFSET FETCH UNION INTERSECT MINUS EXCEPT ALL EXISTS WITH ASC DESC`.split(/\s+/),
 );
 
 const FULLWIDTH: Record<string, string> = {
@@ -97,3 +97,6 @@ export function lex(src: string): Token[] {
   push('eof', '', src.length, src.length);
   return out;
 }
+
+/** 把名字写进 SQL：保留字、小写或带特殊字符的名字要加双引号，例如从 order.csv 导入的表。 */
+export const quoteName = (n: string) => (/^[A-Z_一-鿿][A-Z0-9_$#一-鿿]*$/.test(n) && !RESERVED.has(n) ? n.toLowerCase() : `"${n}"`);

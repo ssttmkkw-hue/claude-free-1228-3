@@ -26,7 +26,7 @@ function setup(r: R) {
       const v = `(${i}, ${r.p(0.15) ? 'NULL' : r.int(12)}, ${r.p(0.15) ? 'NULL' : r.int(5) - 2}, ${r.p(0.15) ? 'NULL' : `'${r.pick(['a', 'ab', 'abc', 'b', 'ba', '中', '中文', 'B'])}'`})`;
       mine.run(`INSERT INTO ${t} VALUES ${v}`); lite.exec(`INSERT INTO ${t} VALUES ${v}`);
     }
-    const sets = [['A'], ['A', 'B'], ['S'], ['B', 'S', 'A'], ['ID'], ['S', 'A']].filter(() => r.p(0.5));
+    const sets = [['A'], ['A', 'B'], ['S'], ['B', 'S', 'A'], ['ID'], ['S', 'A'], ['A + 1'], ['UPPER(S)', 'A'], ['COALESCE(A, 0)'], ['B', 'COALESCE(B, 0)'], ['A + B']].filter(() => r.p(0.5));
     sets.forEach((c, i) => mine.run(`CREATE INDEX ${t}_I${i} ON ${t} (${c.join(',')}) FANOUT ${3 + r.int(6)}`));
   }
   mine.analyze(undefined, r.p(0.5));
@@ -107,6 +107,25 @@ function query(r: R): { sql: string; ordered: boolean } {
   }
   return { sql: `SELECT ${distinct}${cols.join(', ')} FROM ${from}${where}`, ordered: false };
 }
+/** 随机集合运算：2～4 个分支，类型对齐，偶尔嵌套括号、排序和截断。 */
+function setQuery(r: R, depth = 0): { sql: string; ordered: boolean } {
+  const kinds = r.pick([['n', 's'], ['n'], ['n', 'n', 's']] as const);
+  const branch = () => {
+    const t = r.pick(['T1', 'T2', 'T3']);
+    const cols = kinds.map((k) => (r.p(0.08) ? 'NULL' : k === 'n' ? r.pick(['X.A', 'X.B', 'X.A + X.B', '1']) : r.pick(['X.S', "'a'"])));
+    const group = r.p(0.12) ? ` GROUP BY ${kinds.map((k) => (k === 'n' ? 'X.B' : 'X.S')).join(', ')}` : '';
+    return `SELECT ${r.p(0.1) ? 'DISTINCT ' : ''}${(group ? kinds.map((k) => (k === 'n' ? 'X.B' : 'X.S')) : cols).join(', ')} FROM ${t} X${r.p(0.6) ? ` WHERE ${pred(r, ['X'])}` : ''}${group}`;
+  };
+  let sql = branch();
+  for (let i = 1 + r.int(3); i > 0; i--) sql += ` ${r.pick(['UNION', 'UNION ALL', 'INTERSECT', 'EXCEPT'])} ${branch()}`;
+  if (depth) return { sql, ordered: false };
+  if (r.p(0.25)) { // 放进内联视图或 IN 里
+    if (kinds.length === 1) return { sql: `SELECT ID, A FROM T1 Q WHERE Q.A ${r.p(0.4) ? 'NOT ' : ''}IN (${sql})`, ordered: false };
+    return { sql: `SELECT COUNT(*) FROM (${sql}) V`, ordered: false };
+  }
+  if (r.p(0.4)) return { sql: `${sql} ORDER BY ${kinds.map((_, i) => `${i + 1}${r.p(0.4) ? ' DESC NULLS FIRST' : ' NULLS LAST'}`).join(', ')}${r.p(0.6) ? ` LIMIT ${r.int(9)} OFFSET ${r.int(3)}` : ''}`, ordered: true };
+  return { sql, ordered: false };
+}
 const norm = (rows: Row[], ordered: boolean) => { const s = rows.map((x) => JSON.stringify(x)); return ordered ? s : s.sort(); };
 
 describe('与 SQLite 随机对照', () => {
@@ -117,12 +136,12 @@ describe('与 SQLite 随机对照', () => {
       const r = rng(seed * 7919);
       const { mine, lite } = setup(r);
       for (let i = 0; i < 40; i++) {
-        let { sql, ordered } = query(r);
+        let { sql, ordered } = r.p(0.2) ? setQuery(r) : query(r);
         if (/\bC1\b/.test(sql)) sql = `WITH C0 AS (SELECT * FROM T2 WHERE B >= 0), C1 AS (SELECT Z.ID, Z.A, Y.B, Z.S FROM T1 Z LEFT JOIN C0 Y ON Y.A = Z.A) ${sql}`;
         const st = lite.prepare(sql);
         st.setReturnArrays(true);
         const want = norm(st.all() as unknown as Row[], ordered);
-        const modes: PlanOptions[] = [{}, { noIndex: true }, { join: 'nl' }, { join: 'hash' }];
+        const modes: PlanOptions[] = [{}, { noIndex: true }, { join: 'nl' }, { join: 'hash' }, { join: 'merge' }];
         for (const m of modes) {
           const res = mine.run(sql, m);
           shapes.add(planText(res.plan!).replace(/\w_I\d/g, 'I'));

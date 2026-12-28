@@ -1,5 +1,7 @@
 import { BPlusTree, cmpPrefix, type Entry } from './btree';
 import type { HeapPage } from './storage';
+import { exprText, mapExpr, type Expr } from './ast';
+import { compile, type Fn } from './expr';
 import { cmpValue, type Column, type Row, type Value } from './types';
 import { makeRid, ridPage } from './storage';
 
@@ -21,6 +23,8 @@ export interface IndexStats {
   distinctKeys: number;
   /** 聚簇因子：按索引顺序访问表时要切换多少次数据块。越接近块数越好，越接近行数越差。 */
   clustering: number;
+  /** 函数索引里各表达式的统计信息，相当于 Oracle 给隐藏虚拟列收集的那份 */
+  exprs?: Record<string, ColStats>;
 }
 
 export interface Table {
@@ -36,8 +40,13 @@ export interface Table {
 export interface Index {
   name: string;
   table: string;
+  /** 键列名；函数索引的键在这里是表达式的规范文本，例如 UPPER(ENAME) */
   columns: string[];
+  /** 各键列在表里的位置，表达式为 -1 */
   colIdx: number[];
+  /** 与 columns 对应的表达式，普通列为 null；整个索引都是普通列时不设 */
+  exprs?: (Expr | null)[];
+  fns?: (Fn | null)[];
   unique: boolean;
   primary: boolean;
   tree: BPlusTree;
@@ -77,7 +86,15 @@ export function gatherTable(t: Table, histogram = false): TableStats {
   return { rows: t.rowCount, blocks: t.pages.length, avgRow: t.rowCount ? Math.round(bytes / t.rowCount) : 0, cols, histogram };
 }
 
-export function gatherIndex(ix: Index): IndexStats {
+/** 把函数索引的表达式编译成取值函数。 */
+export function compileIndex(ix: Index, t: Table) {
+  const schema = t.columns.map((c) => ({ key: c.name, name: c.name, type: c.type }));
+  ix.fns = ix.exprs?.map((e) => e && compile(e, schema));
+}
+/** 去掉表别名后的规范文本，用来判断查询里的表达式是不是索引里的那个。 */
+export const bareText = (e: Expr) => exprText(mapExpr(e, (x) => (x.k === 'col' ? { ...x, table: '' } : x)));
+
+export function gatherIndex(ix: Index, t: Table): IndexStats {
   let entries = 0, distinctKeys = 0, clustering = 0, leafBlocks = 0, lastPage = -1;
   let last: Entry | undefined;
   for (const l of ix.tree.leaves()) {
@@ -90,9 +107,23 @@ export function gatherIndex(ix: Index): IndexStats {
       last = e;
     }
   }
-  return { entries, leafBlocks, height: ix.tree.height, distinctKeys, clustering };
+  let exprs: IndexStats['exprs'];
+  ix.exprs?.forEach((e, i) => {
+    if (!e) return;
+    const seen = new Set<Value>();
+    let filled = 0, min: Value = null, max: Value = null;
+    for (const { key } of ix.tree.all()) {
+      const v = key[i];
+      if (v === null) continue;
+      filled++; seen.add(v);
+      if (min === null || cmpValue(v, min) < 0) min = v;
+      if (max === null || cmpValue(v, max) > 0) max = v;
+    }
+    (exprs ??= {})[ix.columns[i]] = { ndv: seen.size, nulls: Math.max(0, t.rowCount - filled), min, max };
+  });
+  return { entries, leafBlocks, height: ix.tree.height, distinctKeys, clustering, exprs };
 }
 
-export const keyOf = (ix: Index, row: Row): Value[] => ix.colIdx.map((i) => row[i]);
+export const keyOf = (ix: Index, row: Row): Value[] => ix.colIdx.map((i, k) => (i >= 0 ? row[i] : (ix.fns![k]!(row) as Value)));
 /** 全部键列都为 NULL 的行不进 B+ 树，这就是 Oracle 里 IS NULL 用不上单列索引的原因。 */
 export const indexable = (key: Value[]) => key.some((v) => v !== null);

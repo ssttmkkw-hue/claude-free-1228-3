@@ -5,7 +5,8 @@ import { compile, type Fn, type RunEnv, type Slot } from './expr';
 import type { PlanNode } from './plan';
 import { BLOCK_SIZE, BufferPool, fits, makeRid, ridPage, ridSlot, rowBytes, type HeapPage } from './storage';
 import { bucketOf, hashKey, type Ev } from './trace';
-import { cleanNumber, cmpValue, SqlError, type Column, type Row, type Value } from './types';
+import { isDate } from './parser';
+import { cleanNumber, cmpValue, parseNum, SqlError, type Column, type Row, type Value } from './types';
 
 export interface ExecCtx extends RunEnv {
   /** 子查询编号 → 子计划 */
@@ -84,6 +85,9 @@ function impl(n: PlanNode, ctx: ExecCtx, param?: Param): Gen {
     case 'TABLE_ROWID': return tableByRowid(n, ctx, param);
     case 'NL_JOIN': return nestedLoops(n, ctx, param);
     case 'HASH_JOIN': return hashJoin(n, ctx, param);
+    case 'MERGE_JOIN': return mergeJoin(n, ctx, param);
+    case 'UNION_ALL': return unionAll(n, ctx, param);
+    case 'SET_HASH': return setHash(n, ctx, param);
     case 'FILTER': return filter(n, ctx, param);
     case 'SORT': return sort(n, ctx, param);
     case 'HASH_AGG': case 'SCALAR_AGG': return aggregate(n, ctx, param);
@@ -243,6 +247,76 @@ function* hashJoin(n: PlanNode, ctx: ExecCtx, param?: Param): Gen {
   }
 }
 
+/** 排序合并连接：两边都已按键升序，NULL 在最后。右边键相同的一组先攒起来，供左边相同的键反复使用。 */
+function* mergeJoin(n: PlanNode, ctx: ExecCtx, param?: Param): Gen {
+  const [L, R] = n.children;
+  const kl = n.keys![0].map((e) => compile(e, L.schema, ctx)), kr = n.keys![1].map((e) => compile(e, R.schema, ctx));
+  const ok = all(n.filters, n.schema, ctx);
+  const right = exec(R, ctx, param);
+  const show = (k: Value[] | null) => (k ? k.map((v) => v ?? 'NULL').join(', ') : '（读完了）');
+  const cmp = (a: Value[], b: Value[]) => { for (let i = 0; i < a.length; i++) { const c = cmpValue(a[i], b[i]); if (c) return c; } return 0; };
+  type Head = { k: Value[]; row: Row } | null;
+  let next = null as Head; // 右边已读出、还没归组的一行
+  function* pull(): Generator<Ev, void, void> {
+    for (;;) {
+      const x = right.next();
+      if (x.done) { next = null; return; }
+      if (!isRow(x.value)) { yield x.value; continue; }
+      next = { k: kr.map((f) => f(x.value as Row) as Value), row: x.value };
+      if (next.k.includes(null)) { next = null; continue; } // NULL 不等于任何值
+      return;
+    }
+  }
+  let group: Row[] = [], gk: Value[] | null = null, started = false;
+  for (const a of exec(L, ctx, param)) {
+    if (!isRow(a)) { yield a; continue; }
+    const k = kl.map((f) => f(a) as Value);
+    if (k.includes(null)) continue;
+    if (!started) { started = true; yield* pull(); }
+    if (!gk || cmp(gk, k) !== 0) {
+      group = []; gk = null;
+      while (next && cmp(next.k, k) < 0) { yield { t: 'merge', op: n.id, l: show(k), r: show(next.k), c: 1 }; yield* pull(); }
+      const cur = next as Head;
+      if (!cur) { yield { t: 'merge', op: n.id, l: show(k), r: show(null), c: -1 }; return; } // 右边已空，后面不可能再有匹配
+      if (cmp(cur.k, k) > 0) { yield { t: 'merge', op: n.id, l: show(k), r: show(cur.k), c: -1 }; continue; }
+      gk = k;
+      while (next && cmp(next.k, k) === 0) { group.push(next.row); yield* pull(); }
+    }
+    yield { t: 'merge', op: n.id, l: show(k), r: show(gk), c: 0 };
+    for (const b of group) {
+      const row = [...a, ...b];
+      if (ok(row)) yield row;
+      else if (ctx.tap.full) ctx.tap.skip(n.id);
+      else yield { t: 'skip', op: n.id, row };
+    }
+  }
+}
+
+function* unionAll(n: PlanNode, ctx: ExecCtx, param?: Param): Gen {
+  for (const c of n.children) yield* exec(c, ctx, param);
+}
+
+/** INTERSECT / MINUS：右边进哈希表，左边逐行查。结果去重，NULL 与 NULL 视为相同。 */
+function* setHash(n: PlanNode, ctx: ExecCtx, param?: Param): Gen {
+  const [L, R] = n.children;
+  const right = new Set<string>(), seen = new Set<string>();
+  for (const x of exec(R, ctx, param)) {
+    if (!isRow(x)) { yield x; continue; }
+    const key = hashKey(x);
+    if (right.has(key)) continue;
+    right.add(key);
+    yield { t: 'build', op: n.id, bucket: bucketOf(key), key };
+  }
+  if (!right.size && n.setOp === 'INTERSECT') return; // 右边为空，交集必空，左边不用读
+  for (const x of exec(L, ctx, param)) {
+    if (!isRow(x)) { yield x; continue; }
+    const key = hashKey(x), hit = right.has(key);
+    yield { t: 'probe', op: n.id, bucket: bucketOf(key), key, found: hit ? 1 : 0 };
+    if (hit === (n.setOp === 'INTERSECT') && !seen.has(key)) { seen.add(key); yield x; }
+    else yield { t: 'skip', op: n.id, row: x };
+  }
+}
+
 /** 内联视图：算出内层查询的输出列，再应用外层推给它的条件。 */
 function* view(n: PlanNode, ctx: ExecCtx, param?: Param): Gen {
   const fs = n.items!.map((i) => compile(i.e, n.children[0].schema, ctx));
@@ -383,7 +457,7 @@ function* aggregate(n: PlanNode, ctx: ExecCtx, param?: Param): Gen {
   for (const x of exec(child, ctx, param)) {
     if (!isRow(x)) { yield x; continue; }
     const key = gf.map((f) => f(x) as Value);
-    const hk = key.map((v) => (v === null ? '␀' : typeof v === 'number' ? '#' + v : "'" + v)).join('|');
+    const hk = hashKey(key);
     let g = groups.get(hk);
     const isNew = !g;
     if (!g) groups.set(hk, (g = { key, accs: fresh(), count: 0 }));
@@ -457,12 +531,12 @@ export function checkRow(t: Table, row: Row, at: { pos: number; end: number }): 
     }
     if (c.type === 'NUMBER') {
       if (typeof v !== 'number') {
-        const n = Number(v);
-        if (isNaN(n)) throw new SqlError(`${c.name} 是数字列，'${v}' 无法转换`, at.pos, at.end, '检查 VALUES 的顺序是否和列对应。', 'ORA-01722');
+        const n = parseNum(v);
+        if (n === null) throw new SqlError(`${c.name} 是数字列，'${v}' 无法转换`, at.pos, at.end, '检查 VALUES 的顺序是否和列对应。', 'ORA-01722');
         v = n;
       }
     } else if (c.type === 'DATE') {
-      if (typeof v !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(v)) throw new SqlError(`${c.name} 是日期列，${v} 不是有效日期`, at.pos, at.end, "写成 DATE '2024-01-31'。", 'ORA-01861');
+      if (typeof v !== 'string' || !isDate(v)) throw new SqlError(`${c.name} 是日期列，${v} 不是有效日期`, at.pos, at.end, "写成 DATE '2024-01-31'。", 'ORA-01861');
     } else {
       v = String(v);
       if ([...v].length > c.size) throw new SqlError(`${c.name} 的值太长：实际 ${[...v].length}，最大 ${c.size}`, at.pos, at.end, '', 'ORA-12899');

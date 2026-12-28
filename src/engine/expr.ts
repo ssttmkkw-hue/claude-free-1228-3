@@ -1,6 +1,6 @@
 import { AGGS, exprText, mapExpr, type Expr } from './ast';
 import { isDate } from './parser';
-import { cleanNumber, cmpValue, SqlError, suggest, type Column, type ExprType, type Row, type Value } from './types';
+import { cleanNumber, cmpValue, parseNum, SqlError, suggest, today, type Column, type ExprType, type Row, type Value } from './types';
 
 /** 一行里的一个槽位。key 是表达式指纹（如 O.AMOUNT 或 COUNT(*)），编译时按它定位。 */
 export interface Slot { key: string; name: string; type: ExprType }
@@ -49,8 +49,8 @@ export function bind(root: Expr, scope: Scope, env: BindEnv = {}): Expr {
       if (e.type === t) return e;
       if (e.type === 'VARCHAR2' && t === 'NUMBER') {
         if (e.k === 'lit') {
-          const n = Number(e.v);
-          if (isNaN(n)) throw err(e, `'${e.v}' 无法转换成数字`, '数字列要和数字比较；检查是不是写错了列。', 'ORA-01722');
+          const n = parseNum(e.v);
+          if (n === null) throw err(e, `'${e.v}' 无法转换成数字`, '数字列要和数字比较；检查是不是写错了列。', 'ORA-01722');
           return { ...e, v: n, type: 'NUMBER' };
         }
         return conv(e, 'TO_NUMBER', 'NUMBER');
@@ -78,7 +78,7 @@ export function bind(root: Expr, scope: Scope, env: BindEnv = {}): Expr {
       case 'star': throw err(e, '* 只能单独出现在 SELECT 列表或 COUNT(*) 里', '', 'ORA-00936');
       case 'col': {
         if (e.outer) return e; // 已经绑定过的外层列
-        if (e.name === 'SYSDATE' && !e.table) return { k: 'lit', v: new Date().toISOString().slice(0, 10), type: 'DATE', pos: e.pos, end: e.end };
+        if (e.name === 'SYSDATE' && !e.table) return { k: 'lit', v: today(), type: 'DATE', pos: e.pos, end: e.end };
         if (e.name === 'ROWNUM' && !e.table) throw err(e, 'ROWNUM 目前只支持写成 WHERE ROWNUM <= n', '它必须和其他条件用 AND 并列；想取前 n 名请用 FETCH FIRST n ROWS ONLY。');
         const rels = e.table ? scope.filter((r) => r.alias === e.table) : scope;
         if (!rels.some((r) => r.columns.some((c) => c.name === e.name))) {
@@ -118,7 +118,8 @@ export function bind(root: Expr, scope: Scope, env: BindEnv = {}): Expr {
       case 'un':
         if (e.op === 'NOT') { wantBool(e.e, 'NOT 后面'); return { ...e, type: 'BOOL' }; }
         wantVal(e.e);
-        return { ...e, type: 'NUMBER' };
+        if (e.e.type === 'DATE') throw err(e, '日期前面不能加负号', '', 'ORA-00932');
+        return { ...e, e: e.e.type === 'VARCHAR2' ? conv(e.e, 'TO_NUMBER', 'NUMBER') : e.e, type: 'NUMBER' };
       case 'in': {
         let l = e.e;
         const list = e.list.map((x) => { const [a, b] = coerce(e.e, x); if (a !== e.e) l = a; return b; });
@@ -205,7 +206,12 @@ export interface RunEnv {
 }
 const DAY = 86400000;
 const toDay = (s: string) => Date.parse(s + 'T00:00:00Z') / DAY;
-const fromDay = (n: number) => new Date(n * DAY).toISOString().slice(0, 10);
+/** 天数转日期；超出四位数年份时报错，否则会得到 RangeError 或 '+012345-…' 这样的怪值。 */
+const fromDay = (n: number): string => {
+  const d = new Date(n * DAY), y = d.getUTCFullYear();
+  if (!(y >= 1 && y <= 9999)) throw new SqlError('日期超出范围，年份要在 1 到 9999 之间', 0, 1, '检查加减的天数或月数是不是写大了。', 'ORA-01841');
+  return d.toISOString().slice(0, 10);
+};
 export const str = (v: Value) => (v === null ? '' : String(v));
 
 export function likeRegex(pat: string): RegExp {
@@ -230,7 +236,7 @@ function toChar(v: Value, fmt: string, isDateArg: boolean): Value {
     const [y, m, d] = String(v).split('-');
     const q = String(Math.ceil(Number(m) / 3));
     const wd = '日一二三四五六'[new Date(v + 'T00:00:00Z').getUTCDay()];
-    return (fmt || 'YYYY-MM-DD').replace(/YYYY|MM|DD|DAY|DY|Q/gi, (x) => ({ YYYY: y, MM: m, DD: d, DAY: '星期' + wd, DY: wd, Q: q })[x.toUpperCase()]!);
+    return (fmt || 'YYYY-MM-DD').replace(/"([^"]*)"|YYYY|YY|MM|DD|DAY|DY|Q/gi, (x, lit) => lit ?? ({ YYYY: y, YY: y.slice(2), MM: m, DD: d, DAY: '星期' + wd, DY: wd, Q: q })[x.toUpperCase()]!);
   }
   if (!fmt || typeof v !== 'number') return String(v);
   const body = fmt.toUpperCase().replace(/^FM/, '');
@@ -286,6 +292,7 @@ export function compile(e: Expr, schema: Slot[], env: RunEnv = {}): Fn {
             if (rd) b = toDay(b);
             if (op === '/' && b === 0) throw err(e, '除数为 0', '用 NULLIF(除数, 0) 可以避免这个错误。', 'ORA-01476');
             const v = op === '+' ? a + b : op === '-' ? a - b : op === '*' ? a * b : a / b;
+            if (!Number.isFinite(v)) throw err(e, '计算结果超出数字范围', '', 'ORA-01426');
             return ld !== rd ? fromDay(Math.floor(v)) : cleanNumber(v);
           };
         }
@@ -406,8 +413,8 @@ export function compile(e: Expr, schema: Slot[], env: RunEnv = {}): Fn {
         case 'LEAST': return strict((...v) => v.reduce((x, y) => (cmpValue(x, y) <= 0 ? x : y)));
         case 'TO_CHAR': { const d = e.args[0].type === 'DATE'; return strict((v, f) => toChar(v, f ?? '', d)); }
         case 'TO_NUMBER': return strict((v) => {
-          const n = Number(v);
-          if (isNaN(n)) throw err(e, `“${v}”无法转换成数字`, e.implicit ? '这里发生了隐式转换：字符串列在和数字比较。给数字加上单引号即可。' : '', 'ORA-01722');
+          const n = parseNum(v);
+          if (n === null) throw err(e, `“${v}”无法转换成数字`, e.implicit ? '这里发生了隐式转换：字符串列在和数字比较。给数字加上单引号即可。' : '', 'ORA-01722');
           return n;
         });
         case 'TO_DATE': return strict((v) => {

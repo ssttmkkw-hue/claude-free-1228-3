@@ -259,3 +259,6 @@ details { margin-top: 16px; color: var(--ink-2); font-size: 13px; } summary { cu
 .xplan .planview { background: var(--surface); border-radius: 5px; height: 520px; } .xdetail { margin-top: 14px; }
 .finds { list-style: none; padding: 0; margin: 0; } .finds li { padding: 9px 13px; margin-bottom: 7px; border-radius: 5px; background: var(--surface); } .finds .bad { background: var(--red-soft); } .finds .warn { background: var(--hot-soft); color: var(--ink); font-weight: 400; } .finds .link { padding-left: 0; }
 @media (max-width: 1100px) { .xcols { grid-template-columns: minmax(0, 1fr); } }
+
+.resacts { display: flex; gap: 14px; margin: 0 0 6px; padding: 0 12px; font-size: 12.5px; }
+.merge { display: flex; gap: 12px; align-items: center; flex-wrap: wrap; } .merge b { font-family: var(--mono, monospace); padding: 4px 10px; border: 1px solid var(--line); border-radius: 4px; } .merge b.on { background: var(--hot-soft); border-color: var(--hot); } .merge em { font-style: normal; color: var(--ink-3); }

@@ -142,6 +142,7 @@ export class TxSim {
 
     switch (stmt.k) {
       case 'select': {
+        if (lock && stmt.set) throw new SqlError('FOR UPDATE 不能和集合运算一起用', 0, 1, '', 'ORA-02014');
         for (const f of stmt.from) if (!f.sub && !stmt.ctes) only(f.name);
         const res = db.runStmt(sql, stmt);
         if (lock) {

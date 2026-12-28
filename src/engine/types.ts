@@ -44,6 +44,18 @@ export function cmpValue(a: Value, b: Value): number {
   return a < b ? -1 : 1;
 }
 
+/** 本地时区的今天。用 toISOString 会得到 UTC 日期，在中国早上 8 点前会差一天。 */
+export function today(d = new Date()): string {
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+}
+
+/** 字符串转数字，只认十进制写法；认不出来返回 null。Number(' ') 是 0、Number('0x10') 是 16，都不是 SQL 想要的。 */
+export function parseNum(v: Value): number | null {
+  if (typeof v === 'number') return v;
+  const s = (v ?? '').trim();
+  return /^[+-]?(\d+\.?\d*|\.\d+)(e[+-]?\d+)?$/i.test(s) && Number.isFinite(Number(s)) ? Number(s) : null;
+}
+
 /** 抹掉浮点尾差，例如 0.1 + 0.2。 */
 export function cleanNumber(n: number): number {
   return Number.isInteger(n) ? n : Number(n.toPrecision(14));

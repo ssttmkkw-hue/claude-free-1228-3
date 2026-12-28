@@ -105,7 +105,7 @@ const CN: [RegExp, string, string][] = [
   [/^VIEW/, '视图', '里面的查询单独算出来，没有合并到外层。'],
   [/^PARTITION/, '分区迭代', '逐个访问需要的分区，对照 Pstart 和 Pstop 看裁剪效果。'],
   [/^PX/, '并行执行', '并行进程之间传递数据。'],
-  [/^(UNION|CONCATENATION|INTERSECTION|MINUS)/, '集合运算', '依次执行各个子节点并合并结果。'],
+  [/^(UNION|CONCATENATION|INTERSECT|MINUS)/, '集合运算', '依次执行各个子节点并合并结果。'],
   [/^INLIST ITERATOR/, 'IN 列表迭代', '对列表中的每个值各执行一次下层。'],
   [/^TEMP TABLE TRANSFORMATION/, '物化 WITH', 'WITH 子查询先写进临时表，供多次引用。'],
 ];

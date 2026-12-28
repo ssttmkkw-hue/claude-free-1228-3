@@ -2,7 +2,7 @@ import type { Expr } from './ast';
 import type { Slot } from './expr';
 
 export type Op =
-  | 'DUAL' | 'TABLE_FULL' | 'INDEX_SCAN' | 'TABLE_ROWID' | 'NL_JOIN' | 'HASH_JOIN' | 'FILTER' | 'SORT' | 'HASH_AGG' | 'SCALAR_AGG'
+  | 'DUAL' | 'TABLE_FULL' | 'INDEX_SCAN' | 'TABLE_ROWID' | 'NL_JOIN' | 'HASH_JOIN' | 'MERGE_JOIN' | 'UNION_ALL' | 'SET_HASH' | 'FILTER' | 'SORT' | 'HASH_AGG' | 'SCALAR_AGG'
   | 'VIEW' | 'WINDOW' | 'DISTINCT' | 'STOPKEY' | 'SELECT' | 'INSERT' | 'DELETE' | 'UPDATE' | 'DDL';
 
 export interface IndexScan {
@@ -47,6 +47,8 @@ export interface PlanNode {
   preserved?: 0 | 1;
   /** 半连接（IN / EXISTS）与反连接（NOT IN / NOT EXISTS）。na 表示要考虑 NULL 的 NOT IN */
   semi?: 'semi' | 'anti' | 'na';
+  /** 集合运算 SET_HASH 的种类 */
+  setOp?: 'INTERSECT' | 'MINUS';
   windows?: Expr[];
   keys?: [Expr[], Expr[]];
   sort?: SortKey[];

@@ -47,6 +47,12 @@ export const LEVELS: Level[] = [
     answer: "CREATE INDEX idx_o_cover ON orders (customer_id, status, order_date, amount);\nSELECT order_date, amount FROM orders\nWHERE  customer_id = 42 AND status = '已完成'\nORDER  BY order_date",
   },
   {
+    id: 'tail', title: '手机尾号', story: '快递柜只让客户输入手机号后四位。这条 SQL 写死在设备固件里，条件一个字都不能动。',
+    sql: "SELECT customer_id, name FROM customers\nWHERE  SUBSTR(phone, -4) = '9734'", budget: 6, maxIndex: 1,
+    hints: ['在 PHONE 上建普通索引有用吗？看看「优化器」的诊断。', '索引里能不能直接存后四位？', '函数索引的写法：CREATE INDEX 名字 ON 表 (表达式)，表达式要和条件里的一模一样。'],
+    answer: "CREATE INDEX idx_c_tail ON customers (SUBSTR(phone, -4));\nSELECT customer_id, name FROM customers\nWHERE  SUBSTR(phone, -4) = '9734'",
+  },
+  {
     id: 'skew', title: '估错的行数', story: '退款中的订单只有寥寥几张。索引已经建好，优化器却以为会命中五分之一的表，不肯用它。不准加提示。',
     sql: "SELECT * FROM orders WHERE status = '退款中'", budget: 40, maxIndex: 1,
     hints: ['建好索引再看「优化器」面板：估算行数和实际差多少？', '默认假设每个状态的订单一样多。怎样让优化器知道数据是倾斜的？', '收集直方图：ANALYZE TABLE orders COMPUTE STATISTICS FOR ALL COLUMNS'],
@@ -71,7 +77,7 @@ export function judge(l: Level, r: RunResult, db: Database, baseline: Set<string
   if (want.rows !== norm(r)) return out(false, `结果和原来的不一样：应当返回 ${want.n} 行，现在是 ${r.affected} 行${want.n === r.affected ? '，内容或顺序不同' : ''}。`);
   const made = [...db.indexes.keys()].filter((n) => !baseline.has(n)).length;
   if (made > l.maxIndex) return out(false, l.maxIndex ? `新建了 ${made} 个索引，这一关最多 ${l.maxIndex} 个。先 DROP INDEX 去掉多余的。` : '这一关不允许新建索引，只能改写 SQL。先 DROP INDEX 去掉它。');
-  if (l.id === 'skew' && r.stmt.hints.length) return out(false, '这一关不准使用提示。');
+  if (l.id === 'skew' && r.tokens.some((t) => t.type === 'hint')) return out(false, '这一关不准使用提示。');
   if (r.logical > l.budget) return out(false, `结果正确，但用了 ${r.logical} 次逻辑读，预算是 ${l.budget} 次。`);
   return out(true, `过关！只用了 ${r.logical} 次逻辑读，预算 ${l.budget} 次。`);
 }

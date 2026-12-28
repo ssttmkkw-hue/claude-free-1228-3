@@ -4,7 +4,7 @@ import { buildSamples } from '../data/samples';
 import { Database, DEFAULT_POOL, parse, SqlError, walkPlan, type PlanNode, type RunResult, type Stmt } from '../engine';
 import { CompareView } from './compare';
 import { dictionaryView } from './dictionary';
-import { fill, h, toast } from './dom';
+import { clip, fill, h, toast } from './dom';
 import { createEditor } from './editor';
 import { LabsPanel } from './labs';
 import { logPanel, opPanel, optPanel, resultTable, StoragePanel, syntaxPanel } from './panels';
@@ -58,8 +58,24 @@ async function boot() {
   const example = h('select', { 'aria-label': '示例 SQL', onchange: () => { const e = EXAMPLES[Number(example.value)]; if (e) { ed.set(e.sql); ed.view.focus(); } example.value = ''; } },
     h('option', { value: '' }, '示例…'), [...new Set(EXAMPLES.map((e) => e.group))].map((g) => h('optgroup', { label: g }, EXAMPLES.map((e, i) => (e.group === g ? h('option', { value: i }, e.title) : null))))) as HTMLSelectElement;
 
+  // ---------- 运行历史 ----------
+  let history: string[] = getPref('history', []);
+  const past = h('select', { 'aria-label': '运行历史', title: '最近运行过的 SQL', onchange: () => { const s = history[Number(past.value)]; if (s) { ed.set(s); ed.view.focus(); } past.value = ''; } }) as HTMLSelectElement;
+  const drawHistory = () => {
+    fill(past, h('option', { value: '' }, '历史…'), history.map((s, i) => h('option', { value: i }, clip(s.replace(/\s+/g, ' '), 60))));
+    past.disabled = !history.length;
+  };
+  const remember = (s: string) => {
+    s = s.trim();
+    if (!s || s.length > 5000) return;
+    history = [s, ...history.filter((x) => x !== s)].slice(0, 30);
+    setPref('history', history);
+    drawHistory();
+  };
+  drawHistory();
+
   const left = h('div.left', null,
-    h('div.bar', null, h('button.primary', { onclick: () => run('cursor'), title: 'Ctrl/⌘ + Enter' }, '运行'), h('button', { onclick: () => run('all') }, '全部运行'), h('button', { onclick: () => run('explain'), title: '只生成执行计划，不执行' }, '只看计划'), example),
+    h('div.bar', null, h('button.primary', { onclick: () => run('cursor'), title: 'Ctrl/⌘ + Enter' }, '运行'), h('button', { onclick: () => run('all') }, '全部运行'), h('button', { onclick: () => run('explain'), title: '只生成执行计划，不执行' }, '只看计划'), example, past),
     edHost, outHost);
   const plan = new PlanView(planHost, () => renderPanel());
   const player = new Player((f, done) => onFrame(f, done));
@@ -150,6 +166,7 @@ async function boot() {
         labs.notify(r);
       }
     } catch (e) { fail(e, list); return; } finally { if (list.some((r) => !['select', 'explain', 'flush'].includes(r.stmt.k))) persist(); }
+    remember(mode === 'all' ? src : list.map((r) => r.sql).join(';\n'));
     show(list);
   }
   function fail(e: unknown, before: RunResult[]) {

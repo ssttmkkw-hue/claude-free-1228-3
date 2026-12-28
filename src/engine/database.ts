@@ -1,6 +1,6 @@
-import type { SelectStmt, Stmt } from './ast';
+import { exprText, isAgg, isWindow, mapExpr, walk, type Expr, type SelectStmt, type Stmt } from './ast';
 import { BPlusTree, type BNode, type Entry } from './btree';
-import { gatherIndex, gatherTable, indexable, keyOf, tableRows, type Index, type Table } from './catalog';
+import { compileIndex, gatherIndex, gatherTable, indexable, keyOf, tableRows, type Index, type Table } from './catalog';
 import { bind, compile } from './expr';
 import { exec, insertRows, withSubs, type ExecCtx, type Gen } from './executor';
 import { lex, type Token } from './lexer';
@@ -50,7 +50,24 @@ export interface DbDump {
   v: 1;
   nextId: number;
   tables: Table[];
-  indexes: { name: string; table: string; columns: string[]; unique: boolean; primary: boolean; maxKeys: number; root: number; nodes: BNode[] }[];
+  indexes: { name: string; table: string; columns: string[]; unique: boolean; primary: boolean; exprs?: (Expr | null)[]; maxKeys: number; root: number; nodes: BNode[] }[];
+}
+
+/** 绑定并检查函数索引的表达式。存下来的表达式不带表别名，也不带源码位置。 */
+function indexExpr(raw: Expr, t: Table): Expr {
+  walk(raw, (x) => {
+    if (x.k === 'sub') throw new SqlError('索引表达式里不能有子查询', x.pos, x.end, '', 'ORA-02251');
+    if (x.k === 'col' && x.name === 'SYSDATE' && !x.table) throw new SqlError('索引表达式里不能用 SYSDATE', x.pos, x.end, '它每次执行结果都不同，索引里存的值很快就对不上了。', 'ORA-01743');
+  });
+  const e = bind(raw, [{ alias: '', name: t.name, columns: t.columns }]);
+  let cols = 0;
+  walk(e, (x) => {
+    if (isAgg(x) || isWindow(x)) throw new SqlError('索引表达式里不能用聚合函数或窗口函数', x.pos, x.end, '索引是逐行计算的。', 'ORA-00934');
+    if (x.k === 'col') cols++;
+  });
+  if (e.type === 'BOOL') throw new SqlError('索引键必须是一个值，而不是条件', raw.pos, raw.end, '可以用 CASE WHEN 条件 THEN 1 END 只索引满足条件的行。', 'ORA-00907');
+  if (!cols) throw new SqlError('索引表达式里至少要用到一列', raw.pos, raw.end, '常量对每一行都一样，建索引没有意义。', 'ORA-02327');
+  return mapExpr(e, (x) => ({ ...x, pos: 0, end: 1 }));
 }
 
 const isRow = (x: unknown): x is Row => Array.isArray(x);
@@ -75,21 +92,29 @@ export class Database {
     if (this.tables.has(name) || this.indexes.has(name)) throw new SqlError(`名称 ${name} 已被占用`, 0, 1, '换个名字，或先 DROP TABLE。', 'ORA-00955');
     const t: Table = { name, comment, columns, pages: [], rowCount: 0, modified: 0 };
     this.tables.set(name, t);
-    if (pk) this.createIndex(`PK_${name}`, name, pk, true, DEFAULT_FANOUT, true);
-    uniques.forEach((u, i) => this.createIndex(`UK_${name}_${i + 1}`, name, u, true));
+    try {
+      if (pk) this.createIndex(`PK_${name}`, name, pk, true, DEFAULT_FANOUT, true);
+      uniques.forEach((u, i) => this.createIndex(`UK_${name}_${i + 1}`, name, u, true));
+    } catch (e) {
+      // 约束建不起来，表也不能留下
+      for (const n of this.indexNames(name)) this.dropIndex(n);
+      this.tables.delete(name);
+      throw e;
+    }
     return t;
   }
-  createIndex(name: string, table: string, columns: string[], unique = false, fanout = DEFAULT_FANOUT, primary = false): Index {
+  createIndex(name: string, table: string, columns: string[], unique = false, fanout = DEFAULT_FANOUT, primary = false, exprs?: (Expr | null)[]): Index {
     if (this.indexes.has(name) || this.tables.has(name)) throw new SqlError(`名称 ${name} 已被占用`, 0, 1, '换个索引名。', 'ORA-00955');
     const t = this.table(table);
     const colIdx = columns.map((c) => t.columns.findIndex((x) => x.name === c));
     const dup = [...this.indexes.values()].find((x) => x.table === table && x.columns.join() === columns.join());
     if (dup) throw new SqlError(`这组列上已经有索引 ${dup.name}`, 0, 1, '同样的列组合不需要第二个索引。', 'ORA-01408');
-    const ix = { name, table, columns, colIdx, unique, primary } as Index;
+    const ix = { name, table, columns, colIdx, unique, primary, exprs } as Index;
+    compileIndex(ix, t);
     const entries: Entry[] = [];
     for (const { row, rid } of tableRows(t)) { const key = keyOf(ix, row); if (indexable(key)) entries.push({ key, rid }); }
     ix.tree = BPlusTree.build(entries, fanout, this.alloc);
-    ix.stats = gatherIndex(ix);
+    ix.stats = gatherIndex(ix, t);
     if (unique && ix.stats.distinctKeys !== entries.length) throw new SqlError('现有数据里有重复键值，无法创建唯一索引', 0, 1, '去掉 UNIQUE，或先清理重复数据。', 'ORA-01452');
     this.indexes.set(name, ix);
     return ix;
@@ -110,13 +135,13 @@ export class Database {
     const ix = this.indexes.get(name)!;
     this.pool.discard(ix.tree.nodes.keys());
     ix.tree = BPlusTree.build([...ix.tree.all()], ix.tree.maxKeys, this.alloc);
-    ix.stats = gatherIndex(ix);
+    ix.stats = gatherIndex(ix, this.table(ix.table));
   }
   analyze(table?: string, histogram = false) {
     for (const t of table ? [this.table(table)] : this.tables.values()) {
       t.stats = gatherTable(t, histogram);
       t.modified = 0;
-      for (const ix of this.indexes.values()) if (ix.table === t.name) ix.stats = gatherIndex(ix);
+      for (const ix of this.indexes.values()) if (ix.table === t.name) ix.stats = gatherIndex(ix, t);
     }
   }
   setPoolSize(n: number) { this.pool = new BufferPool(n); }
@@ -239,10 +264,11 @@ export class Database {
         break;
       case 'createIndex': {
         const t = this.table(stmt.table, stmt.tpos);
-        const names = stmt.cols.map((c) => c.name);
-        for (const c of stmt.cols) if (!t.columns.some((x) => x.name === c.name)) throw new SqlError(`列 ${c.name} 不存在`, c.pos, c.end, `${t.name} 的列有：${t.columns.map((x) => x.name).join('、')}`, 'ORA-00904');
+        const exprs = stmt.cols.map((c) => (c.e ? indexExpr(c.e, t) : null));
+        const names = stmt.cols.map((c, i) => (exprs[i] ? exprText(exprs[i]) : c.name));
+        for (const c of stmt.cols) if (!c.e && !t.columns.some((x) => x.name === c.name)) throw new SqlError(`列 ${c.name} 不存在`, c.pos, c.end, `${t.name} 的列有：${t.columns.map((x) => x.name).join('、')}`, 'ORA-00904');
         if (new Set(names).size < names.length) throw new SqlError('索引列重复', stmt.cols[0].pos, stmt.cols[stmt.cols.length - 1].end, '', 'ORA-00957');
-        const ix = this.createIndex(stmt.name, stmt.table, names, stmt.unique, stmt.fanout);
+        const ix = this.createIndex(stmt.name, stmt.table, names, stmt.unique, stmt.fanout, false, exprs.some(Boolean) ? exprs : undefined);
         res.message = `索引 ${ix.name} 已创建：树高 ${ix.stats.height}，叶子 ${ix.stats.leafBlocks} 块，聚簇因子 ${ix.stats.clustering}`;
         break;
       }
@@ -344,7 +370,7 @@ export class Database {
   dump(): DbDump {
     return {
       v: 1, nextId: this.nextId, tables: [...this.tables.values()],
-      indexes: [...this.indexes.values()].map((x) => ({ name: x.name, table: x.table, columns: x.columns, unique: x.unique, primary: x.primary, maxKeys: x.tree.maxKeys, root: x.tree.root, nodes: [...x.tree.nodes.values()] })),
+      indexes: [...this.indexes.values()].map((x) => ({ name: x.name, table: x.table, columns: x.columns, unique: x.unique, primary: x.primary, exprs: x.exprs, maxKeys: x.tree.maxKeys, root: x.tree.root, nodes: [...x.tree.nodes.values()] })),
     };
   }
   static restore(d: DbDump, poolSize = DEFAULT_POOL): Database {
@@ -357,7 +383,9 @@ export class Database {
       tree.root = x.root;
       for (const n of x.nodes) tree.nodes.set(n.id, n);
       const ix: Index = { name: x.name, table: x.table, columns: x.columns, unique: x.unique, primary: x.primary, colIdx: x.columns.map((c) => t.columns.findIndex((y) => y.name === c)), tree, stats: null! };
-      ix.stats = gatherIndex(ix);
+      ix.exprs = x.exprs;
+      compileIndex(ix, t);
+      ix.stats = gatherIndex(ix, t);
       db.indexes.set(x.name, ix);
     }
     return db;
