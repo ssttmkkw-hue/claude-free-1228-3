@@ -6,6 +6,13 @@ import { cleanNumber, cmpValue, SqlError, suggest, type Column, type ExprType, t
 export interface Slot { key: string; name: string; type: ExprType }
 export interface ScopeRel { alias: string; name: string; columns: Pick<Column, 'name' | 'type'>[] }
 export type Scope = ScopeRel[];
+/** 子查询绑定时需要的外部能力，由规划器提供。 */
+export interface BindEnv {
+  /** 本层找不到列时，去外层查询里找；找到则登记为相关列 */
+  outer?: (e: Expr & { k: 'col' }) => Expr | undefined;
+  /** 规划一个子查询，返回它的编号、输出列类型和引用到的外层列 */
+  sub?: (e: Expr & { k: 'sub' }) => { id: number; types: ExprType[]; refs: Expr[] };
+}
 
 const FUNCS: Record<string, { n: [number, number]; ret: ExprType | 'ARG' }> = {
   UPPER: { n: [1, 1], ret: 'VARCHAR2' }, LOWER: { n: [1, 1], ret: 'VARCHAR2' }, TRIM: { n: [1, 1], ret: 'VARCHAR2' },
@@ -19,14 +26,18 @@ const FUNCS: Record<string, { n: [number, number]; ret: ExprType | 'ARG' }> = {
   EXTRACT: { n: [2, 2], ret: 'NUMBER' }, ADD_MONTHS: { n: [2, 2], ret: 'DATE' }, MONTHS_BETWEEN: { n: [2, 2], ret: 'NUMBER' },
   COUNT: { n: [1, 1], ret: 'NUMBER' }, SUM: { n: [1, 1], ret: 'NUMBER' }, AVG: { n: [1, 1], ret: 'NUMBER' },
   MIN: { n: [1, 1], ret: 'ARG' }, MAX: { n: [1, 1], ret: 'ARG' },
+  ROW_NUMBER: { n: [0, 0], ret: 'NUMBER' }, RANK: { n: [0, 0], ret: 'NUMBER' }, DENSE_RANK: { n: [0, 0], ret: 'NUMBER' }, NTILE: { n: [1, 1], ret: 'NUMBER' },
+  LAG: { n: [1, 3], ret: 'ARG' }, LEAD: { n: [1, 3], ret: 'ARG' }, FIRST_VALUE: { n: [1, 1], ret: 'ARG' }, LAST_VALUE: { n: [1, 1], ret: 'ARG' },
 };
+const WINDOW_ONLY = new Set(['ROW_NUMBER', 'RANK', 'DENSE_RANK', 'NTILE', 'LAG', 'LEAD', 'FIRST_VALUE', 'LAST_VALUE']);
+const NEED_ORDER = new Set(['ROW_NUMBER', 'RANK', 'DENSE_RANK', 'NTILE', 'LAG', 'LEAD']);
 export const FUNCTION_NAMES = Object.keys(FUNCS);
 
 const CN: Record<string, string> = { NUMBER: '数字', VARCHAR2: '字符串', DATE: '日期', BOOL: '条件', NULL: 'NULL' };
 const err = (e: Expr, m: string, hint = '', code = '') => new SqlError(m, e.pos, e.end, hint, code);
 
 /** 名称解析 + 类型检查 + 隐式转换。返回的新表达式里每个列都带上了表别名。 */
-export function bind(root: Expr, scope: Scope): Expr {
+export function bind(root: Expr, scope: Scope, env: BindEnv = {}): Expr {
   const conv = (e: Expr, name: string, type: ExprType): Expr => ({ k: 'fn', name, args: [e], implicit: true, type, pos: e.pos, end: e.end });
 
   /** Oracle 的比较规则：字符串遇到数字转数字，遇到日期转日期。列在字符串一侧时，索引就此失效。 */
@@ -66,9 +77,14 @@ export function bind(root: Expr, scope: Scope): Expr {
       case 'lit': return { ...e, type: e.type ?? (e.v === null ? 'NULL' : typeof e.v === 'number' ? 'NUMBER' : 'VARCHAR2') };
       case 'star': throw err(e, '* 只能单独出现在 SELECT 列表或 COUNT(*) 里', '', 'ORA-00936');
       case 'col': {
+        if (e.outer) return e; // 已经绑定过的外层列
         if (e.name === 'SYSDATE' && !e.table) return { k: 'lit', v: new Date().toISOString().slice(0, 10), type: 'DATE', pos: e.pos, end: e.end };
         if (e.name === 'ROWNUM' && !e.table) throw err(e, 'ROWNUM 目前只支持写成 WHERE ROWNUM <= n', '它必须和其他条件用 AND 并列；想取前 n 名请用 FETCH FIRST n ROWS ONLY。');
         const rels = e.table ? scope.filter((r) => r.alias === e.table) : scope;
+        if (!rels.some((r) => r.columns.some((c) => c.name === e.name))) {
+          const o = env.outer?.(e);
+          if (o?.k === 'col') return { ...o, pos: e.pos, end: e.end, outer: true };
+        }
         if (e.table && !rels.length) {
           const orig = scope.find((r) => r.name === e.table);
           const s = orig?.alias ?? suggest(e.table, scope.map((r) => r.alias));
@@ -124,6 +140,22 @@ export function bind(root: Expr, scope: Scope): Expr {
         if (bad) throw err(bad, `CASE 各分支类型不一致：${CN[known[0].type!]}和${CN[bad.type!]}`, '用 TO_CHAR 统一成字符串，或统一成数字。', 'ORA-00932');
         return { ...e, type: known[0]?.type ?? 'NULL' };
       }
+      case 'sub': {
+        if (e.id !== undefined) return e;
+        if (!env.sub) throw err(e, '这里不能使用子查询', '把它挪到 WHERE、SELECT 列表或 FROM 里。', 'ORA-22818');
+        const s = env.sub(e);
+        if (e.kind !== 'exists' && s.types.length !== 1) throw err(e, `子查询应当只返回 1 列，这里返回了 ${s.types.length} 列`, '', s.types.length ? 'ORA-00913' : 'ORA-00936');
+        let x = e.x;
+        if (x) {
+          wantVal(x);
+          // 用一个同类型的占位列来推导隐式转换规则
+          const probe: Expr = { k: 'col', name: '子查询列', type: s.types[0], pos: e.pos, end: e.end };
+          const [a, b] = coerce(x, probe);
+          if (b !== probe) throw err(e, `${CN[x.type!]}和子查询返回的${CN[s.types[0]]}类型不同`, '在子查询里用 TO_NUMBER 或 TO_CHAR 转成同一种类型。', 'ORA-00932');
+          x = a;
+        }
+        return { ...e, x, id: s.id, refs: s.refs, type: e.kind === 'scalar' ? s.types[0] : 'BOOL' };
+      }
       case 'fn': {
         const f = FUNCS[e.name];
         if (!f) {
@@ -133,6 +165,13 @@ export function bind(root: Expr, scope: Scope): Expr {
         if (!e.star && (e.args.length < f.n[0] || e.args.length > f.n[1]))
           throw err(e, `函数 ${e.name} 需要 ${f.n[0] === f.n[1] ? f.n[0] : `${f.n[0]}~${f.n[1]}`} 个参数，这里给了 ${e.args.length} 个`, '', e.args.length < f.n[0] ? 'ORA-00938' : 'ORA-00939');
         e.args.forEach(wantVal);
+        if (WINDOW_ONLY.has(e.name) && !e.over) throw err(e, `${e.name} 是窗口函数，后面要跟 OVER (…)`, `例如 ${e.name}(${e.args.length ? '列' : ''}) OVER (PARTITION BY 部门 ORDER BY 工资 DESC)。`, 'ORA-30484');
+        if (e.over) {
+          if (!WINDOW_ONLY.has(e.name) && !AGGS.has(e.name)) throw err(e, `${e.name} 不能当窗口函数用`, '', 'ORA-00923');
+          if (NEED_ORDER.has(e.name) && !e.over.order.length) throw err(e, `${e.name} 的 OVER 里必须有 ORDER BY`, '没有顺序就谈不上名次和前后行。', 'ORA-30485');
+          if (e.over.order.length && e.distinct) throw err(e, '带 ORDER BY 的窗口里不能用 DISTINCT', '', 'ORA-30487');
+          [...e.over.partition, ...e.over.order.map((o) => o.e)].forEach(wantVal);
+        }
         const a0 = e.args[0];
         let args = e.args;
         if (['SUM', 'AVG', 'ROUND', 'CEIL', 'FLOOR', 'ABS', 'SIGN', 'MOD'].includes(e.name)) {
@@ -159,6 +198,11 @@ export function bind(root: Expr, scope: Scope): Expr {
 
 // ---------- 编译成闭包 ----------
 export type Fn = (row: Row) => any;
+/** 运行期环境：外层查询的当前行，以及执行子查询的能力。 */
+export interface RunEnv {
+  outer?: { row: Row; schema: Slot[] };
+  runSub?: (id: number, outer: { row: Row; schema: Slot[] }, limit: number) => Row[];
+}
 const DAY = 86400000;
 const toDay = (s: string) => Date.parse(s + 'T00:00:00Z') / DAY;
 const fromDay = (n: number) => new Date(n * DAY).toISOString().slice(0, 10);
@@ -211,13 +255,21 @@ function trunc(v: Value, a: Value | undefined): Value {
  * 把绑定好的表达式编译成闭包。先查槽位：若当前行里已经有这个表达式的结果
  * （比如聚合算子算好的 COUNT(*)），直接取值，否则递归编译。
  */
-export function compile(e: Expr, schema: Slot[]): Fn {
+export function compile(e: Expr, schema: Slot[], env: RunEnv = {}): Fn {
   const idx = schema.findIndex((s) => s.key === exprText(e));
   if (idx >= 0) return (r) => r[idx];
-  const c = (x: Expr) => compile(x, schema);
+  const c = (x: Expr) => compile(x, schema, env);
   switch (e.k) {
     case 'lit': { const v = e.v; return () => v; }
-    case 'col': throw err(e, `列 ${exprText(e)} 在这里不可用`, '用了分组以后，只能引用 GROUP BY 里的列，或用聚合函数把它包起来。', 'ORA-00979');
+    case 'col': {
+      if (e.outer) {
+        const o = env.outer;
+        const k = o ? o.schema.findIndex((s) => s.key === exprText(e)) : -1;
+        // 规划阶段的试编译没有外层行，只检查形式
+        return () => (k >= 0 ? o!.row[k] : null);
+      }
+      throw err(e, `列 ${exprText(e)} 在这里不可用`, '用了分组以后，只能引用 GROUP BY 里的列，或用聚合函数把它包起来。', 'ORA-00979');
+    }
     case 'star': throw err(e, '* 用错了位置');
     case 'bin': {
       const l = c(e.l), r = c(e.r);
@@ -290,7 +342,35 @@ export function compile(e: Expr, schema: Slot[]): Fn {
       const ws = e.whens.map((x) => [c(x.c), c(x.v)] as const), els = e.els ? c(e.els) : () => null;
       return (w) => { for (const [k, v] of ws) if (k(w) === true) return v(w); return els(w); };
     }
+    case 'sub': {
+      const x = e.x && c(e.x);
+      const refs = e.refs!.map(c); // 顺带检查：分组之后，相关列必须仍然可用
+      // 同样的外层取值不必重复执行，Oracle 的 FILTER 也有这样的缓存
+      const cache = new Map<string, { rows: Row[]; set?: Set<Value>; hasNull?: boolean }>();
+      const { kind, not, id } = e;
+      return (w) => {
+        const key = JSON.stringify(refs.map((f) => f(w)));
+        let hit = cache.get(key);
+        if (!hit) {
+          const o = env.outer;
+          hit = { rows: env.runSub!(id!, { row: o ? [...w, ...o.row] : w, schema: o ? [...schema, ...o.schema] : schema }, kind === 'exists' ? 1 : kind === 'scalar' ? 2 : Infinity) };
+          if (kind === 'in') { hit.set = new Set(hit.rows.map((r) => r[0])); hit.hasNull = hit.set.delete(null); }
+          if (cache.size < 5000) cache.set(key, hit);
+        }
+        if (kind === 'exists') return hit.rows.length > 0 !== not;
+        if (kind === 'scalar') {
+          if (hit.rows.length > 1) throw err(e, '子查询返回了多行，这里只能接受一行', '加上更严格的条件，或用 MAX、MIN 聚合成一行；如果本意是“属于其中之一”，请改用 IN。', 'ORA-01427');
+          return hit.rows.length ? hit.rows[0][0] : null;
+        }
+        const v = x!(w) as Value;
+        if (!hit.set!.size && !hit.hasNull) return not;
+        if (v === null) return null;
+        if (hit.set!.has(v)) return !not;
+        return hit.hasNull ? null : not;
+      };
+    }
     case 'fn': {
+      if (e.over) throw err(e, `窗口函数 ${e.name} 只能写在 SELECT 列表或 ORDER BY 里`, '要按它的结果过滤，先放进子查询：SELECT * FROM (SELECT …, ROW_NUMBER() OVER (…) rn FROM …) WHERE rn = 1。', 'ORA-30483');
       if (AGGS.has(e.name)) throw err(e, `这里不能使用聚合函数 ${e.name}`, 'WHERE 在分组之前执行；对分组结果的过滤要写在 HAVING 里。', 'ORA-00934');
       const a = e.args.map(c);
       const strict = (f: (...v: any[]) => Value): Fn => (w) => {
@@ -353,7 +433,7 @@ export function compile(e: Expr, schema: Slot[]): Fn {
 /** 表达式是否为常量（不含列引用和聚合）。 */
 export function isConst(e: Expr): boolean {
   let ok = true;
-  mapExpr(e, (x) => { if (x.k === 'col' || (x.k === 'fn' && AGGS.has(x.name))) ok = false; return x; });
+  mapExpr(e, (x) => { if (x.k === 'col' || x.k === 'sub' || (x.k === 'fn' && (AGGS.has(x.name) || x.over))) ok = false; return x; });
   return ok;
 }
 export function constValue(e: Expr): Value | undefined {

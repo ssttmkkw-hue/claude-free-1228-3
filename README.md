@@ -62,7 +62,9 @@ FROM dept d JOIN emp e ON e.deptno = d.deptno;
 
 **SQL**
 - 查询：`SELECT [DISTINCT]`、`WHERE`、`INNER / LEFT / CROSS JOIN`、`GROUP BY`、`HAVING`、`ORDER BY … NULLS FIRST/LAST`、`FETCH FIRST`、`OFFSET`、`LIMIT`、`ROWNUM <= n`、`EXPLAIN PLAN FOR`
-- 修改：`INSERT`（可多行）、`UPDATE`、`DELETE`，出错时整条语句回滚
+- 子查询：`IN`、`EXISTS`、标量子查询（可关联外层）、`FROM` 里的内联视图、`WITH`
+- 窗口函数：`ROW_NUMBER`、`RANK`、`DENSE_RANK`、`NTILE`、`LAG`、`LEAD`、`FIRST_VALUE`、`LAST_VALUE` 和各聚合函数的 `OVER (PARTITION BY … ORDER BY … ROWS …)`
+- 修改：`INSERT`（可多行，也可 `INSERT … SELECT`）、`UPDATE`、`DELETE`，出错时整条语句回滚
 - 定义：`CREATE TABLE`（主键、唯一、非空）、`CREATE [UNIQUE] INDEX`（可复合）、`DROP`、`ANALYZE TABLE … [FOR ALL COLUMNS]`、`ALTER SYSTEM FLUSH BUFFER_CACHE`
 - 表达式：三值逻辑、`CASE`、`LIKE`、`IN`、`BETWEEN`、日期运算和三十多个常用函数；空串等同 NULL
 - 报错定位到行列，附 ORA 编号和中文修改建议，能识别拼错的关键字和中文标点
@@ -71,8 +73,8 @@ FROM dept d JOIN emp e ON e.deptno = d.deptno;
 - 1 KB 页式存储，LRU 缓冲池，区分逻辑读和物理读，脏块淘汰时写回
 - 真实的 B+ 树：批量建树、插入、对半分裂与 90-10 分裂、删除、正反向范围扫描
 - 算子：全表扫描、索引唯一 / 范围 / 全 / IN 列表扫描、回表、嵌套循环、哈希连接、过滤、排序、Top-N 排序、哈希分组、去重、提前停止
-- 代价优化器：连接顺序枚举、选择率估算、聚簇因子、覆盖索引、借索引免排序、谓词下推、外连接消除、可选直方图
-- Oracle 风格提示：`FULL`、`INDEX`、`NO_INDEX`、`USE_NL`、`USE_HASH`、`LEADING`
+- 代价优化器：连接顺序枚举、选择率估算、聚簇因子、覆盖索引、借索引免排序、谓词下推、外连接消除、子查询展开（半连接、反连接，正确处理 `NOT IN` 遇到 NULL）、可选直方图
+- Oracle 风格提示：`FULL`、`INDEX`、`NO_INDEX`、`USE_NL`、`USE_HASH`、`LEADING`、`NO_UNNEST`
 
 **数据**
 - 内置商店订单（客户、商品、订单、明细）和员工部门两套中文示例，共六张表
@@ -85,7 +87,7 @@ FROM dept d JOIN emp e ON e.deptno = d.deptno;
 - 数据块是 1 KB（Oracle 默认 8 KB），每个索引节点默认最多 32 个键，这样几千行数据就能看出层次
 - 代价公式是简化版，常数写在 [`src/engine/plan.ts`](src/engine/plan.ts)，「优化器」面板底部也有说明
 - `CREATE INDEX … FANOUT n` 是这里特有的写法，用来指定每个节点最多几个键，方便观察分裂
-- 暂时没有事务、子查询和窗口函数
+- 暂时没有事务，也不支持 `UNION`、`CONNECT BY` 和函数索引
 
 ## 测试
 
@@ -112,7 +114,6 @@ tests/        测试
 
 ## 后续计划
 
-- 子查询、`EXISTS`、CTE 和窗口函数
 - 事务实验室：双会话时间线，演示多版本读、行锁、死锁和隔离级别
 - 慢查询闯关：在读取次数预算内完成调优
 - 导入 CSV，粘贴 `DBMS_XPLAN` 文本生成计划树

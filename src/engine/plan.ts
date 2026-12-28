@@ -3,7 +3,7 @@ import type { Slot } from './expr';
 
 export type Op =
   | 'DUAL' | 'TABLE_FULL' | 'INDEX_SCAN' | 'TABLE_ROWID' | 'NL_JOIN' | 'HASH_JOIN' | 'FILTER' | 'SORT' | 'HASH_AGG' | 'SCALAR_AGG'
-  | 'DISTINCT' | 'STOPKEY' | 'SELECT' | 'INSERT' | 'DELETE' | 'UPDATE' | 'DDL';
+  | 'VIEW' | 'WINDOW' | 'DISTINCT' | 'STOPKEY' | 'SELECT' | 'INSERT' | 'DELETE' | 'UPDATE' | 'DDL';
 
 export interface IndexScan {
   kind: 'unique' | 'range' | 'full' | 'inlist';
@@ -26,6 +26,8 @@ export interface PlanNode {
   obj?: string;
   alias?: string;
   children: PlanNode[];
+  /** 表达式里的子查询，执行到相应表达式时才启动 */
+  subs?: { id: number; plan: PlanNode }[];
   schema: Slot[];
   /** 单次启动预计输出行数 */
   rows: number;
@@ -43,6 +45,9 @@ export interface PlanNode {
   scan?: IndexScan;
   /** 外连接时保留哪一侧：对应 children 下标 */
   preserved?: 0 | 1;
+  /** 半连接（IN / EXISTS）与反连接（NOT IN / NOT EXISTS）。na 表示要考虑 NULL 的 NOT IN */
+  semi?: 'semi' | 'anti' | 'na';
+  windows?: Expr[];
   keys?: [Expr[], Expr[]];
   sort?: SortKey[];
   topN?: number;
@@ -62,6 +67,7 @@ export interface OptTrace { rels: RelInfo[]; candidates: Candidate[]; rewrites: 
 export function* walkPlan(n: PlanNode): Generator<PlanNode> {
   yield n;
   for (const c of n.children) yield* walkPlan(c);
+  for (const s of n.subs ?? []) yield* walkPlan(s.plan);
 }
 
 /** 代价常数。单位「1」等于一次随机单块物理读。 */

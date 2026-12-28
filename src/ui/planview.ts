@@ -5,13 +5,16 @@ import type { Frame } from './replay';
 const W = 232, H = 61, GX = 18, GY = 20;
 interface Pos { n: PlanNode; x: number; y: number }
 
+/** 画在下方的节点：输入子树，以及表达式里的子查询。 */
+const below = (n: PlanNode) => [...n.children, ...(n.subs ?? []).map((s) => s.plan)];
+
 /** 自底向上的整齐树布局：叶子依次排开，父节点居中。 */
 function layout(root: PlanNode): { pos: Map<number, Pos>; w: number; h: number } {
   const pos = new Map<number, Pos>();
   let next = 0, deep = 0;
   const go = (n: PlanNode, d: number): number => {
     deep = Math.max(deep, d);
-    const xs = n.children.map((c) => go(c, d + 1));
+    const xs = below(n).map((c) => go(c, d + 1));
     const x = xs.length ? (xs[0] + xs[xs.length - 1]) / 2 : next++ * (W + GX);
     pos.set(n.id, { n, x, y: d * (H + GY) });
     return x;
@@ -55,12 +58,13 @@ export class PlanView {
     const pad = 14;
     let edges = '', nodes = '';
     for (const { n, x, y } of pos.values()) {
-      for (const c of n.children) {
+      for (const c of below(n)) {
+        const sub = !n.children.includes(c);
         this.parent.set(c.id, n.id);
         const p = pos.get(c.id)!;
         const x1 = p.x + W / 2, y1 = p.y, x2 = x + W / 2, y2 = y + H, m = (y1 + y2) / 2;
         // 数据从下往上流，所以路径从孩子画到父亲
-        edges += `<path class="edge" data-from="${c.id}" d="M${x1} ${y1} C${x1} ${m} ${x2} ${m} ${x2} ${y2}"/><text class="edge-n" data-edge="${c.id}" x="${(x1 + x2) / 2 + 8}" y="${m + 4}"></text>`;
+        edges += `<path class="edge${sub ? ' sub' : ''}" data-from="${c.id}" d="M${x1} ${y1} C${x1} ${m} ${x2} ${m} ${x2} ${y2}"/><text class="edge-n" data-edge="${c.id}" x="${(x1 + x2) / 2 + 8}" y="${m + 4}"></text>`;
       }
       const noEst = n.op === 'INSERT';
       nodes += `<g class="node op-${n.op}" data-id="${n.id}" tabindex="0" role="button" aria-label="${esc(n.cn)}" transform="translate(${x} ${y})">

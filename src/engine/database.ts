@@ -2,7 +2,7 @@ import type { SelectStmt, Stmt } from './ast';
 import { BPlusTree, type BNode, type Entry } from './btree';
 import { gatherIndex, gatherTable, indexable, keyOf, tableRows, type Index, type Table } from './catalog';
 import { bind, compile } from './expr';
-import { exec, insertRows, type ExecCtx, type Gen } from './executor';
+import { exec, insertRows, withSubs, type ExecCtx, type Gen } from './executor';
 import { lex, type Token } from './lexer';
 import { parse } from './parser';
 import { walkPlan, type OptTrace, type PlanNode } from './plan';
@@ -115,12 +115,13 @@ export class Database {
   }
   setPoolSize(n: number) { this.pool = new BufferPool(n); }
 
-  private ctx(pool = this.pool): ExecCtx {
-    return {
-      tables: this.tables, indexes: this.indexes, pool, undo: [],
+  private ctx(pool = this.pool, plan?: PlanNode): ExecCtx {
+    return withSubs({
+      tables: this.tables, indexes: this.indexes, pool, undo: [], side: [],
+      subs: new Map(plan ? [...walkPlan(plan)].flatMap((n) => (n.subs ?? []).map((s) => [s.id, s.plan] as const)) : []),
       pageOf: (id) => this.heap.get(id)!,
       allocHeap: (t) => { const p = newHeapPage(this.alloc()); this.heap.set(p.id, p); t.pages.push(p); return p; },
-    };
+    });
   }
 
   // ---------- SQL 入口 ----------
@@ -129,11 +130,13 @@ export class Database {
   /** 执行单条语句。pool 可以传入独立缓冲池，用于冷启动对比而不打扰主缓冲池。 */
   run(sql: string, opts: PlanOptions & { pool?: BufferPool } = {}): RunResult { return this.runStmt(sql, parse(sql)[0], opts); }
 
+  /** 规划器眼中的数据库。从没收集过统计信息的表会先补一次，相当于 Oracle 的动态采样。 */
+  private view(poolSize: number) {
+    return { tables: this.tables, indexes: this.indexes, poolSize, ensureStats: (t: Table) => { if (!t.stats) this.analyze(t.name); } };
+  }
   /** 只做规划，不执行。 */
   plan(q: SelectStmt, opts: PlanOptions = {}, poolSize = this.pool.capacity): { plan: PlanNode; opt: OptTrace } {
-    // 从没收集过统计信息的表先补一次，相当于 Oracle 的动态采样
-    for (const r of q.from) { const t = this.tables.get(r.name); if (t && !t.stats) this.analyze(t.name); }
-    const p = new Planner({ tables: this.tables, indexes: this.indexes, poolSize }, opts);
+    const p = new Planner(this.view(poolSize), opts);
     return { plan: p.planSelect(q), opt: p.trace };
   }
 
@@ -168,9 +171,9 @@ export class Database {
         res.plan = plan;
         res.opt = opt;
         res.columns = plan.schema.map((s) => ({ name: s.name, type: s.type }));
-        this.snapshot(res, [...walkPlan(plan)].flatMap((n) => (n.op === 'INDEX_SCAN' ? [n.obj!] : [])), q.from.map((f) => f.name), pool);
+        this.snapshotPlan(res, plan, pool);
         if (stmt.k === 'explain') { res.explainOnly = true; res.message = '只生成了执行计划，没有执行。'; break; }
-        this.record(res, exec(plan, this.ctx(pool)), pool, true);
+        this.record(res, exec(plan, this.ctx(pool, plan)), pool, true);
         res.message = `返回 ${res.affected} 行`;
         break;
       }
@@ -192,22 +195,33 @@ export class Database {
           });
           return { row, pos, end };
         });
-        res.plan = root('INSERT', 'INSERT STATEMENT', '插入行', t.name, rows.length);
-        this.snapshot(res, this.indexNames(t.name), [t.name], pool);
-        const ctx = this.ctx(pool);
-        this.atomic(ctx, () => this.record(res, insertRows(0, t, rows, ctx), pool, false));
+        let from: Parameters<typeof insertRows>[4];
+        const top = root('INSERT', 'INSERT STATEMENT', '插入行', t.name, rows.length);
+        if (stmt.q) {
+          const { plan, opt } = this.plan(stmt.q, opts, pool.capacity);
+          if (plan.schema.length !== names.length) throw new SqlError(`查询返回 ${plan.schema.length} 列，但需要 ${names.length} 列`, stmt.q.pos, stmt.q.end, `按顺序对应：${names.map((i) => t.columns[i].name).join('、')}`, plan.schema.length < names.length ? 'ORA-00947' : 'ORA-00913');
+          let id = 1;
+          const shift = (n: PlanNode): PlanNode => ({ ...n, id: id++, children: n.children.map(shift), subs: n.subs?.map((s) => ({ id: s.id, plan: shift(s.plan) })) });
+          const src = { ...shift(plan), label: 'SELECT', cn: '数据来源' };
+          Object.assign(top, { children: [src], rows: plan.rows, cost: plan.cost });
+          res.opt = opt;
+          from = { plan: src, pos: stmt.q.pos, end: stmt.q.end, map: (r) => { const row: Row = t.columns.map(() => null); r.forEach((v, k) => (row[names[k]] = v)); return row; } };
+        }
+        res.plan = top;
+        this.snapshotPlan(res, top, pool, t.name);
+        const ctx = this.ctx(pool, top);
+        this.atomic(ctx, () => this.record(res, insertRows(0, t, rows, ctx, from), pool, false));
         res.message = `已插入 ${res.affected} 行`;
         break;
       }
       case 'delete':
       case 'update': {
         const t = this.table(stmt.from.name, stmt.from.pos);
-        if (!t.stats) this.analyze(t.name);
-        const pl = new Planner({ tables: this.tables, indexes: this.indexes, poolSize: pool.capacity }, opts);
+        const pl = new Planner(this.view(pool.capacity), opts);
         res.plan = pl.planModify(stmt.k === 'delete' ? 'DELETE' : 'UPDATE', stmt.from, stmt.where, stmt.hints, stmt.k === 'update' ? stmt.sets : []);
         res.opt = pl.trace;
-        this.snapshot(res, this.indexNames(t.name), [t.name], pool);
-        const ctx = this.ctx(pool);
+        this.snapshotPlan(res, res.plan, pool, t.name);
+        const ctx = this.ctx(pool, res.plan);
         this.atomic(ctx, () => this.record(res, exec(res.plan!, ctx), pool, false));
         res.message = `已${stmt.k === 'delete' ? '删除' : '更新'} ${res.affected} 行`;
         break;
@@ -265,6 +279,11 @@ export class Database {
   treeSnap(name: string): TreeSnap {
     const ix = this.indexes.get(name)!;
     return { name, table: ix.table, columns: ix.columns, root: ix.tree.root, nodes: new Map(ix.tree.nodes), maxKeys: ix.tree.maxKeys };
+  }
+  /** 计划会碰到的表和索引；修改语句还要加上目标表的全部索引。 */
+  private snapshotPlan(res: RunResult, plan: PlanNode, pool: BufferPool, target?: string) {
+    const ns = [...walkPlan(plan)];
+    this.snapshot(res, [...(target ? this.indexNames(target) : []), ...ns.flatMap((n) => (n.op === 'INDEX_SCAN' ? [n.obj!] : []))], [...(target ? [target] : []), ...ns.flatMap((n) => (n.op === 'TABLE_FULL' || n.op === 'TABLE_ROWID' ? [n.obj!] : []))], pool);
   }
   private snapshot(res: RunResult, indexes: string[], tables: string[], pool: BufferPool) {
     res.before = {

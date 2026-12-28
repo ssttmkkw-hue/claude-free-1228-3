@@ -138,6 +138,7 @@ svg.plan { flex: none; }
 .plan .node.active .box { fill: var(--hot-soft); stroke: var(--hot); stroke-width: 2.2; }
 .plan .node.idle { opacity: .6; } .plan .node:focus-visible { outline: none; } .plan .node:focus-visible .box { stroke: var(--hot); stroke-width: 3; }
 .plan .edge { fill: none; stroke: var(--line); stroke-linecap: round; } .plan .edge.used { stroke: var(--ink-3); opacity: .55; }
+.plan .edge.sub { stroke-dasharray: 3 4; }
 .plan .edge.flow { stroke: var(--hot); opacity: 1; stroke-dasharray: 7 6; animation: flow .35s linear infinite; }
 @keyframes flow { to { stroke-dashoffset: -13; } }
 .plan .edge-n { font: 11px var(--mono); fill: var(--ink-3); }

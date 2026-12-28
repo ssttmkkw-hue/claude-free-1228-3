@@ -32,6 +32,40 @@ function setup(r: R) {
   mine.analyze(undefined, r.p(0.5));
   return { mine, lite };
 }
+let subNo = 0;
+/** 随机子查询条件：IN / EXISTS / 标量，带或不带关联，带或不带 NULL */
+function subPred(r: R, al: string[]): string {
+  const i = `Q${++subNo}`, t = r.pick(['T1', 'T2', 'T3']), o = `${r.pick(al)}.${r.pick(['A', 'B', 'ID'])}`, c = r.pick(['A', 'B', 'ID']);
+  const local = r.p(0.5) ? pred(r, [i], 1) : '', corr = `${i}.${r.pick(['A', 'B', 'ID'])} = ${r.pick(al)}.${r.pick(['A', 'B', 'ID'])}`;
+  const w = (...xs: string[]) => { const k = xs.filter(Boolean); return k.length ? ' WHERE ' + k.join(' AND ') : ''; };
+  const not = r.p(0.4) ? 'NOT ' : '';
+  return r.pick([
+    () => `${o} ${not}IN (SELECT ${i}.${c} FROM ${t} ${i}${w(local)})`,
+    () => `${o} ${not}IN (SELECT ${i}.${c} FROM ${t} ${i}${w(local, `${i}.${c} IS NOT NULL`)})`,
+    () => `${o} ${not}IN (SELECT ${i}.${c} FROM ${t} ${i}${w(corr, local)})`,
+    () => `${o} ${not}IN (SELECT MAX(${i}.${c}) FROM ${t} ${i}${w(local)} GROUP BY ${i}.S)`,
+    () => `${not}EXISTS (SELECT 1 FROM ${t} ${i}${w(corr, local)})`,
+    () => `${not}EXISTS (SELECT 1 FROM ${t} ${i} JOIN T1 ${i}J ON ${i}J.A = ${i}.B${w(corr, local)})`,
+    () => `${o} ${r.pick(['=', '>', '<='])} (SELECT ${r.pick(['MAX', 'MIN', 'COUNT', 'SUM'])}(${i}.${c}) FROM ${t} ${i}${w(r.p(0.6) ? corr : '', local)})`,
+    // 两层嵌套，最里层引用最外层
+    () => `EXISTS (SELECT 1 FROM ${t} ${i} WHERE ${i}.ID IN (SELECT ${i}K.ID FROM T2 ${i}K WHERE ${i}K.A = ${o}))`,
+  ])();
+}
+function windowExpr(r: R, al: string[]): string {
+  const c = () => `${r.pick(al)}.${r.pick(Object.keys(COLS))}`, n = `${r.pick(al)}.${r.pick(['A', 'B'])}`;
+  const part = r.p(0.7) ? `PARTITION BY ${c()} ` : '';
+  // 排名和前后行依赖次序：用全部列收尾；仍然并列的行必然完全相同，谁先谁后不影响结果
+  const uniq = `ORDER BY ${n} ${r.p(0.5) ? 'DESC NULLS FIRST' : 'NULLS LAST'}, ${al.flatMap((a) => Object.keys(COLS).map((k) => `${a}.${k} NULLS LAST`)).join(', ')}`;
+  return r.pick([
+    () => `ROW_NUMBER() OVER (${part}${uniq})`, () => `${r.pick(['RANK', 'DENSE_RANK'])}() OVER (${part}ORDER BY ${n} NULLS LAST)`, () => `${r.pick(['LAG', 'LEAD'])}(${n}, ${1 + r.int(2)}, -9) OVER (${part}${uniq})`,
+    () => `${r.pick(['SUM', 'COUNT', 'MIN', 'MAX'])}(${n}) OVER (${part}${r.p(0.6) ? `ORDER BY ${n} NULLS LAST` : ''})`, () => `NTILE(${1 + r.int(4)}) OVER (${part}${uniq})`,
+    () => `${r.pick(['SUM', 'COUNT'])}(${n}) OVER (${part}${uniq} ROWS BETWEEN ${r.pick(['UNBOUNDED', '1', '2'])} PRECEDING AND ${r.pick(['CURRENT ROW', '1 FOLLOWING', 'UNBOUNDED FOLLOWING'])})`,
+    () => `FIRST_VALUE(${n}) OVER (${part}${uniq})`, () => `COUNT(*) OVER (${part})`,
+  ])();
+}
+const TABLE = (r: R) => r.p(0.2) ? r.pick([
+  () => `(SELECT ID, A, B, S FROM ${r.pick(['T1', 'T2'])} WHERE A > ${r.int(6)})`, () => `(SELECT MIN(ID) ID, A, SUM(B) B, MAX(S) S FROM ${r.pick(['T1', 'T2', 'T3'])} GROUP BY A)`, () => 'C1', () => `(SELECT DISTINCT 1 ID, A, B, S FROM T3)`,
+])() : r.pick(['T1', 'T2', 'T3']);
 function pred(r: R, al: string[], depth = 0): string {
   if (depth < 2 && r.p(0.25)) return `(${pred(r, al, depth + 1)} ${r.pick(['AND', 'OR'])} ${pred(r, al, depth + 1)})`;
   if (depth < 2 && r.p(0.08)) return `NOT (${pred(r, al, depth + 1)})`;
@@ -48,14 +82,15 @@ function pred(r: R, al: string[], depth = 0): string {
 }
 function query(r: R): { sql: string; ordered: boolean } {
   const n = 1 + r.int(3), al = ['X', 'Y', 'Z'].slice(0, n);
-  let from = `${r.pick(['T1', 'T2', 'T3'])} X`;
+  let from = `${TABLE(r)} X`;
   for (let i = 1; i < n; i++) {
     const prev = al.slice(0, i), c = r.pick(['A', 'B', 'ID', 'S']);
     let on = `${r.pick(prev)}.${c} = ${al[i]}.${c === 'S' ? 'S' : r.pick(['A', 'B', 'ID'])}`;
     if (r.p(0.3)) on += ` AND ${pred(r, al.slice(0, i + 1), 1)}`;
-    from += ` ${r.pick(['JOIN', 'LEFT JOIN'])} ${r.pick(['T1', 'T2', 'T3'])} ${al[i]} ON ${on}`;
+    from += ` ${r.pick(['JOIN', 'LEFT JOIN'])} ${TABLE(r)} ${al[i]} ON ${on}`;
   }
-  const where = r.p(0.7) ? ` WHERE ${pred(r, al)}${r.p(0.4) ? ` AND ${pred(r, al)}` : ''}` : '';
+  const conds = [...(r.p(0.6) ? [pred(r, al)] : []), ...(r.p(0.3) ? [pred(r, al)] : []), ...(r.p(0.4) ? [subPred(r, al)] : []), ...(r.p(0.08) ? [`(${pred(r, al)} OR ${subPred(r, al)})`] : [])];
+  const where = conds.length ? ' WHERE ' + conds.join(' AND ') : '';
   const c = () => `${r.pick(al)}.${r.pick(Object.keys(COLS))}`;
   if (r.p(0.3)) {
     const gs = r.p(0.8) ? [...new Set([c(), ...(r.p(0.3) ? [c()] : [])])] : [];
@@ -63,7 +98,7 @@ function query(r: R): { sql: string; ordered: boolean } {
     const having = r.p(0.3) ? ` HAVING COUNT(*) > ${r.int(4)}` : '';
     return { sql: `SELECT ${[...gs, 'COUNT(*)', `COUNT(${a})`, `SUM(${a})`, `MIN(${c()})`, `MAX(${a})`, `COUNT(DISTINCT ${a})`].join(', ')} FROM ${from}${where}${gs.length ? ` GROUP BY ${gs.join(', ')}` : ''}${having}`, ordered: false };
   }
-  const cols = [c(), c(), `${r.pick(al)}.A + ${r.pick(al)}.B`];
+  const cols = [c(), c(), `${r.pick(al)}.A + ${r.pick(al)}.B`, ...(r.p(0.25) ? [windowExpr(r, al)] : []), ...(r.p(0.15) ? [`(SELECT MAX(W.B) FROM T1 W WHERE W.A = ${r.pick(al)}.A)`] : [])];
   const distinct = r.p(0.2) ? 'DISTINCT ' : '';
   if (r.p(0.4)) {
     // 按全部输出列排序，保证截断后的结果唯一确定
@@ -82,7 +117,8 @@ describe('与 SQLite 随机对照', () => {
       const r = rng(seed * 7919);
       const { mine, lite } = setup(r);
       for (let i = 0; i < 40; i++) {
-        const { sql, ordered } = query(r);
+        let { sql, ordered } = query(r);
+        if (/\bC1\b/.test(sql)) sql = `WITH C0 AS (SELECT * FROM T2 WHERE B >= 0), C1 AS (SELECT Z.ID, Z.A, Y.B, Z.S FROM T1 Z LEFT JOIN C0 Y ON Y.A = Z.A) ${sql}`;
         const st = lite.prepare(sql);
         st.setReturnArrays(true);
         const want = norm(st.all() as unknown as Row[], ordered);
@@ -94,7 +130,8 @@ describe('与 SQLite 随机对照', () => {
         }
         // 再把落选的候选计划也逐个强制执行一遍
         for (const c of mine.run('EXPLAIN PLAN FOR ' + sql).opt!.candidates.slice(1, 6)) {
-          const forced = sql.replace('SELECT', `SELECT ${c.hint}`);
+          const at = sql.startsWith('WITH') ? sql.indexOf('C0 Y ON Y.A = Z.A) ') + 18 : 0;
+          const forced = sql.slice(0, at) + sql.slice(at).replace('SELECT', `SELECT ${c.hint}`);
           expect(norm(mine.run(forced).rows, ordered), `种子 ${seed}：${forced}`).toEqual(want);
         }
       }

@@ -85,7 +85,7 @@ export function opPanel(el: HTMLElement, res: RunResult, f: Frame, id: number | 
     h('dl.facts', null, facts.map(([k, v]) => h('div', null, h('dt', null, k), h('dd', null, v)))),
     list('定位条件（access）', n.access), list('过滤条件（filter）', n.filters),
     n.sort ? h('div.pred', null, h('b', null, '排序键'), n.sort.map((x) => h('code', null, exprText(x.e) + (x.desc ? ' DESC' : '')))) : null,
-    n.groups?.length ? list('分组键', n.groups) : null, n.aggs?.length ? list('聚合', n.aggs) : null,
+    n.windows?.length ? list('窗口', n.windows) : null, n.groups?.length ? list('分组键', n.groups) : null, n.aggs?.length ? list('聚合', n.aggs) : null,
     n.notes.length ? h('ul.notes', null, n.notes.map((x) => h('li', null, x))) : null, live);
 }
 
@@ -127,28 +127,30 @@ function exprTree(e: Expr): T {
     case 'like': return { t: '模式', v: e.not ? 'NOT LIKE' : 'LIKE', c: [e.e, e.pat].map(exprTree), at };
     case 'isnull': return { t: '判空', v: e.not ? 'IS NOT NULL' : 'IS NULL', c: [exprTree(e.e)], at };
     case 'case': return { t: '分支', v: 'CASE', c: [...e.whens.map((w): T => ({ t: 'WHEN', c: [exprTree(w.c), exprTree(w.v)] })), ...(e.els ? [{ t: 'ELSE', c: [exprTree(e.els)] }] : [])], at };
-    case 'fn': return { t: '函数', v: e.name + (e.star ? '(*)' : e.distinct ? ' DISTINCT' : ''), c: e.args.map(exprTree), at };
+    case 'fn': return { t: '函数', v: e.name + (e.star ? '(*)' : e.distinct ? ' DISTINCT' : ''), c: [...e.args.map(exprTree), ...(e.over ? [{ t: '窗口', v: 'OVER', c: [...(e.over.partition.length ? [{ t: '分区', v: 'PARTITION BY', c: e.over.partition.map(exprTree) }] : []), ...(e.over.order.length ? [{ t: '排序', v: 'ORDER BY', c: e.over.order.map((o): T => ({ t: o.desc ? '降序' : '升序', c: [exprTree(o.e)] })) }] : [])] }] : [])], at };
+    case 'sub': return { t: '子查询', v: e.kind === 'scalar' ? '取一个值' : (e.not ? 'NOT ' : '') + e.kind.toUpperCase(), c: [...(e.x ? [exprTree(e.x)] : []), selTree(e.q)], at };
   }
 }
+const selTree = (q: SelectStmt): T => ({
+  t: '查询', v: q.distinct ? 'SELECT DISTINCT' : 'SELECT', at: [q.pos, q.end], c: [
+    ...(q.ctes ?? []).map((c): T => ({ t: 'WITH', v: c.name, c: [selTree(c.q)] })),
+    ...(q.hints.length ? [{ t: '提示', v: q.hints.map((x) => `${x.name}(${x.args.join(' ')})`).join(' ') }] : []),
+    { t: '输出列', c: q.items.map((i) => (i.alias ? { t: '别名', v: i.alias, c: [exprTree(i.e)] } : exprTree(i.e))) },
+    { t: '来源', v: 'FROM', c: q.from.map((f): T => ({ t: JOIN[f.join], v: f.sub ? `内联视图 ${f.alias.startsWith('VW_') ? '' : f.alias}` : f.alias === f.name ? f.name : `${f.name} ${f.alias}`, at: [f.pos, f.end], c: [...(f.sub ? [selTree(f.sub)] : []), ...(f.on ? [{ t: '连接条件', v: 'ON', c: [exprTree(f.on)] }] : [])] })) },
+    ...(q.where ? [{ t: '行过滤', v: 'WHERE', c: [exprTree(q.where)] }] : []),
+    ...(q.groupBy.length ? [{ t: '分组', v: 'GROUP BY', c: q.groupBy.map(exprTree) }] : []),
+    ...(q.having ? [{ t: '组过滤', v: 'HAVING', c: [exprTree(q.having)] }] : []),
+    ...(q.orderBy.length ? [{ t: '排序', v: 'ORDER BY', c: q.orderBy.map((o): T => ({ t: o.desc ? '降序' : '升序', c: [exprTree(o.e)] })) }] : []),
+    ...(q.limit !== undefined || q.offset ? [{ t: '限制行数', v: `${q.offset ? `跳过 ${q.offset}，` : ''}取 ${q.limit ?? '全部'}` }] : []),
+  ],
+});
 const JOIN = { first: '主表', cross: '交叉连接', inner: '内连接', left: '左连接' };
 function stmtTree(s: Stmt): T {
   const at: [number, number] = [s.pos, s.end];
-  const sel = (q: SelectStmt): T => ({
-    t: '查询', v: q.distinct ? 'SELECT DISTINCT' : 'SELECT', at: [q.pos, q.end], c: [
-      ...(q.hints.length ? [{ t: '提示', v: q.hints.map((x) => `${x.name}(${x.args.join(' ')})`).join(' ') }] : []),
-      { t: '输出列', c: q.items.map((i) => (i.alias ? { t: '别名', v: i.alias, c: [exprTree(i.e)] } : exprTree(i.e))) },
-      { t: '来源', v: 'FROM', c: q.from.map((f): T => ({ t: JOIN[f.join], v: f.alias === f.name ? f.name : `${f.name} ${f.alias}`, at: [f.pos, f.end], c: f.on ? [{ t: '连接条件', v: 'ON', c: [exprTree(f.on)] }] : [] })) },
-      ...(q.where ? [{ t: '行过滤', v: 'WHERE', c: [exprTree(q.where)] }] : []),
-      ...(q.groupBy.length ? [{ t: '分组', v: 'GROUP BY', c: q.groupBy.map(exprTree) }] : []),
-      ...(q.having ? [{ t: '组过滤', v: 'HAVING', c: [exprTree(q.having)] }] : []),
-      ...(q.orderBy.length ? [{ t: '排序', v: 'ORDER BY', c: q.orderBy.map((o): T => ({ t: o.desc ? '降序' : '升序', c: [exprTree(o.e)] })) }] : []),
-      ...(q.limit !== undefined || q.offset ? [{ t: '限制行数', v: `${q.offset ? `跳过 ${q.offset}，` : ''}取 ${q.limit ?? '全部'}` }] : []),
-    ],
-  });
   switch (s.k) {
-    case 'select': return sel(s);
-    case 'explain': return { t: '只看计划', v: 'EXPLAIN', at, c: [sel(s.q)] };
-    case 'insert': return { t: '插入', v: s.table, at, c: [...(s.cols ? [{ t: '目标列', v: s.cols.map((c) => c.name).join(', ') }] : []), ...s.rows.slice(0, 20).map((r, i): T => ({ t: `第 ${i + 1} 行`, c: r.map(exprTree) }))] };
+    case 'select': return selTree(s);
+    case 'explain': return { t: '只看计划', v: 'EXPLAIN', at, c: [selTree(s.q)] };
+    case 'insert': return { t: '插入', v: s.table, at, c: [...(s.cols ? [{ t: '目标列', v: s.cols.map((c) => c.name).join(', ') }] : []), ...(s.q ? [selTree(s.q)] : []), ...s.rows.slice(0, 20).map((r, i): T => ({ t: `第 ${i + 1} 行`, c: r.map(exprTree) }))] };
     case 'delete': return { t: '删除', v: s.from.name, at, c: s.where ? [{ t: '行过滤', v: 'WHERE', c: [exprTree(s.where)] }] : [] };
     case 'update': return { t: '更新', v: s.from.name, at, c: [...s.sets.map((x): T => ({ t: '赋值', v: x.col, c: [exprTree(x.e)] })), ...(s.where ? [{ t: '行过滤', v: 'WHERE', c: [exprTree(s.where)] }] : [])] };
     case 'createTable': return { t: '建表', v: s.name, at, c: s.cols.map((c): T => ({ t: '列', v: `${c.name} ${c.type}${c.type === 'VARCHAR2' ? `(${c.size})` : ''}${c.notNull ? ' NOT NULL' : ''}` })) };

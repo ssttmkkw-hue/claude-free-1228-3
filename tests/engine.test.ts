@@ -150,3 +150,53 @@ describe('修改数据', () => {
     expect(q('select count(*) from dept').rows).toEqual([[8]]);
   });
 });
+
+describe('子查询与窗口函数', () => {
+  it('IN / EXISTS 展开为半连接，NOT EXISTS 展开为反连接', () => {
+    const a = q("select count(*) from customers where customer_id in (select customer_id from orders where status = '退款中')");
+    expect(ops(a).join()).toMatch(/SEMI/);
+    expect(a.opt!.rewrites.join()).toMatch('半连接');
+    const b = q('select c.customer_id from customers c where not exists (select 1 from orders o where o.customer_id = c.customer_id)');
+    const c = q('select c.customer_id from customers c left join orders o on o.customer_id = c.customer_id where o.order_id is null');
+    expect(ops(b).join()).toMatch(/ANTI/);
+    expect(b.rows.length).toBeGreaterThan(10);
+    expect(b.rows.map(String).sort()).toEqual(c.rows.map(String).sort());
+  });
+  it('NOT IN 遇到子查询里的 NULL，一行都不返回', () => {
+    const r = q('select * from dept where deptno not in (select deptno from emp)');
+    expect(r.rows).toEqual([]);
+    expect(ops(r).join()).toMatch('ANTI NA');
+    expect(q('select dname from dept where deptno not in (select deptno from emp where deptno is not null)').rows).toEqual([['战略规划部']]);
+  });
+  it('相关标量子查询按外层取值缓存', () => {
+    const r = q('select e.ename from emp e where e.sal = (select max(x.sal) from emp x where x.deptno = e.deptno)');
+    const sub = [...walkPlan(r.plan!)].find((n) => n.label === 'SUBQUERY')!;
+    expect(r.op.get(sub.id)!.starts).toBe(8); // 7 个部门 + NULL
+    expect(r.rows.length).toBeGreaterThanOrEqual(7);
+    expect([...r.op.values()].reduce((s, o) => s + o.logical, 0)).toBe(r.logical);
+  });
+  it('NO_UNNEST 阻止展开', () => expect(ops(q('select * from dept d where exists (select /*+ no_unnest */ 1 from emp e where e.deptno = d.deptno)'))).toContain('SUBQUERY'));
+  it('每组前 N 名：窗口函数 + 内联视图', () => {
+    const r = q('select deptno, ename, rn from (select deptno, ename, row_number() over (partition by deptno order by sal desc) rn from emp) where rn <= 2 order by 1, 3');
+    expect(r.rows.filter((x) => x[0] === 20).map((x) => x[2])).toEqual([1, 2]);
+  });
+  it('CTE 可以多次引用、可以嵌套引用前面的 CTE', () => {
+    const r = q('with a as (select deptno, avg(sal) s from emp group by deptno), b as (select max(s) m from a) select a.deptno from a join b on a.s = b.m');
+    expect(r.rows).toEqual([[10]]);
+  });
+  it('INSERT … SELECT 与带子查询的 UPDATE、DELETE', () => {
+    q('create table top_emp (no number primary key, name varchar2(20)); insert into top_emp select empno, ename from emp where sal > 50000');
+    const n = q('select count(*) from emp where sal > 50000').rows[0][0];
+    expect(q('select count(*) from top_emp').rows[0][0]).toBe(n);
+    q('delete from top_emp where no in (select empno from emp where deptno = 10)');
+    expect(q('select count(*) from top_emp').rows[0][0]).toBe((n as number) - 1);
+    q('update emp e set sal = (select max(sal) from emp x where x.deptno = e.deptno) where e.deptno = 50');
+    expect(q('select count(distinct sal) from emp where deptno = 50').rows).toEqual([[1]]);
+  });
+  it.each([
+    ['select * from emp where row_number() over (order by sal) = 1', 'ORA-30483', /子查询/], ['select * from emp where sal = (select sal from emp)', 'ORA-01427', /多行/],
+    ['select (select empno, ename from emp) from dual', 'ORA-00913', /1 列/], ['select row_number() over () from emp', 'ORA-30485', /ORDER BY/], ['select row_number() from emp', 'ORA-30484', /OVER/],
+    ['select * from (select enam from emp)', 'ORA-00904', /ENAME/], ['with a as (select 1 x from dual) select y from a', 'ORA-00904', /X/], ['select * from emp where empno in (select empno from emp', 'ORA-00907', /括号/],
+    ['select e.ename from emp e where exists (select 1 from dept d where d.deptno = z.deptno)', 'ORA-00904', /Z/],
+  ])('错误提示：%s', (s, code, re) => { const e = err(s); expect(e.code).toBe(code); expect(e.message + e.hint).toMatch(re); });
+});

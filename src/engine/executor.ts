@@ -1,13 +1,17 @@
 import type { Expr } from './ast';
 import { type Bound, type BtEvent } from './btree';
 import { indexable, keyOf, type Index, type Table } from './catalog';
-import { compile, type Fn, type Slot } from './expr';
+import { compile, type Fn, type RunEnv, type Slot } from './expr';
 import type { PlanNode } from './plan';
 import { BLOCK_SIZE, BufferPool, fits, makeRid, ridPage, ridSlot, rowBytes, type HeapPage } from './storage';
 import { bucketOf, hashKey, type Ev } from './trace';
 import { cleanNumber, cmpValue, SqlError, type Column, type Row, type Value } from './types';
 
-export interface ExecCtx {
+export interface ExecCtx extends RunEnv {
+  /** 子查询编号 → 子计划 */
+  subs: Map<number, PlanNode>;
+  /** 表达式求值途中产生的事件（来自子查询），由最近的 exec 外壳转交出去 */
+  side: Ev[];
   tables: Map<string, Table>;
   indexes: Map<string, Index>;
   pool: BufferPool;
@@ -32,20 +36,42 @@ interface Param { row: Row; schema: Slot[] }
 export function* exec(n: PlanNode, ctx: ExecCtx, param?: Param): Gen {
   yield { t: 'open', op: n.id };
   for (const x of impl(n, ctx, param)) {
+    if (ctx.side.length) yield* ctx.side.splice(0);
     if (isRow(x)) yield { t: 'row', op: n.id, row: x };
     yield x;
   }
+  if (ctx.side.length) yield* ctx.side.splice(0);
   yield { t: 'close', op: n.id };
 }
 
-const all = (es: Expr[], schema: Slot[]): Fn => {
-  const fs = es.map((e) => compile(e, schema));
+/**
+ * 给上下文装上执行子查询的能力。表达式求值是普通函数调用，不能 yield，
+ * 所以子查询的事件先攒在 side 里；每层子查询有自己的 side，不会互相串。
+ */
+export function withSubs(ctx: ExecCtx): ExecCtx {
+  ctx.runSub = (id, outer, limit) => {
+    const rows: Row[] = [];
+    const inner = withSubs({ ...ctx, outer, side: [] });
+    for (const x of exec(ctx.subs.get(id)!, inner)) {
+      if (!isRow(x)) ctx.side.push(x);
+      else if (rows.push(x) >= limit) break;
+      if (ctx.side.length > 3_000_000) throw new SqlError('子查询执行的步骤太多，已中止', 0, 1, '试着给子查询的关联列建索引，或改写成 JOIN。', 'ORA-01013');
+    }
+    return rows;
+  };
+  return ctx;
+}
+
+const all = (es: Expr[], schema: Slot[], ctx: ExecCtx): Fn => {
+  const fs = es.map((e) => compile(e, schema, ctx));
   return (r) => { for (const f of fs) if (f(r) !== true) return false; return true; };
 };
 
 function impl(n: PlanNode, ctx: ExecCtx, param?: Param): Gen {
   switch (n.op) {
-    case 'DUAL': return dual(n);
+    case 'DUAL': return dual(n, ctx);
+    case 'VIEW': return view(n, ctx, param);
+    case 'WINDOW': return windowSort(n, ctx, param);
     case 'TABLE_FULL': return tableFull(n, ctx);
     case 'INDEX_SCAN': return indexScan(n, ctx, param);
     case 'TABLE_ROWID': return tableByRowid(n, ctx, param);
@@ -67,14 +93,14 @@ function page(ctx: ExecCtx, op: number, id: number, obj: string, kind: 'heap' | 
 }
 const bt = (n: number, index: string, ev: BtEvent): Ev => ({ t: 'bt', op: n, index, ev });
 
-function* dual(n: PlanNode): Gen {
+function* dual(n: PlanNode, ctx: ExecCtx): Gen {
   const r: Row = ['X', 0];
-  if (all(n.filters, n.schema)(r)) yield r;
+  if (all(n.filters, n.schema, ctx)(r)) yield r;
 }
 
 function* tableFull(n: PlanNode, ctx: ExecCtx): Gen {
   const t = ctx.tables.get(n.obj!)!;
-  const ok = all(n.filters, n.schema);
+  const ok = all(n.filters, n.schema, ctx);
   for (const p of [...t.pages]) {
     yield page(ctx, n.id, p.id, t.name, 'heap');
     for (let s = 0; s < p.rows.length; s++) {
@@ -90,7 +116,7 @@ function* tableFull(n: PlanNode, ctx: ExecCtx): Gen {
 function* indexScan(n: PlanNode, ctx: ExecCtx, param?: Param): Gen {
   const ix = ctx.indexes.get(n.obj!)!;
   const sc = n.scan!;
-  const val = (e: Expr): Value => compile(e, param?.schema ?? [])(param?.row ?? []);
+  const val = (e: Expr): Value => compile(e, param?.schema ?? [], ctx)(param?.row ?? []);
   const eq = sc.eq.map(val);
   if (eq.some((v) => v === null)) return; // 和 NULL 比较永远不成立
   const ranges: { low?: Bound; high?: Bound }[] = [];
@@ -109,7 +135,7 @@ function* indexScan(n: PlanNode, ctx: ExecCtx, param?: Param): Gen {
     }
     ranges.push({ low, high });
   }
-  const ok = all(n.filters, n.schema);
+  const ok = all(n.filters, n.schema, ctx);
   for (const { low, high } of ranges) {
     for (const ev of ix.tree.scan(low, high, sc.desc)) {
       if (ev.b === 'visit') yield page(ctx, n.id, ev.node, ix.name, 'index');
@@ -127,7 +153,7 @@ function* indexScan(n: PlanNode, ctx: ExecCtx, param?: Param): Gen {
 
 function* tableByRowid(n: PlanNode, ctx: ExecCtx, param?: Param): Gen {
   const t = ctx.tables.get(n.obj!)!;
-  const ok = all(n.filters, n.schema);
+  const ok = all(n.filters, n.schema, ctx);
   let pinned = -1; // 连续几行在同一块时，块一直被钉住，不重复计逻辑读（聚簇因子就是这么影响读取次数的）
   for (const x of exec(n.children[0], ctx, param)) {
     if (!isRow(x)) { yield x; continue; }
@@ -142,30 +168,38 @@ function* tableByRowid(n: PlanNode, ctx: ExecCtx, param?: Param): Gen {
 
 function* nestedLoops(n: PlanNode, ctx: ExecCtx, param?: Param): Gen {
   const [L, R] = n.children;
-  const ok = all(n.filters, n.schema);
+  const ok = all(n.filters, n.semi ? [...L.schema, ...R.schema] : n.schema, ctx);
   for (const a of exec(L, ctx, param)) {
     if (!isRow(a)) { yield a; continue; }
     let matched = false;
     for (const b of exec(R, ctx, { row: a, schema: L.schema })) {
       if (!isRow(b)) { yield b; continue; }
       const row = [...a, ...b];
-      if (ok(row)) { matched = true; yield row; }
+      if (ok(row)) { matched = true; if (n.semi) break; yield row; }
       else yield { t: 'skip', op: n.id, row };
     }
-    if (!matched && n.preserved === 0) yield [...a, ...R.schema.map(() => null)];
+    if (n.semi) { if (matched === (n.semi === 'semi')) yield a; else yield { t: 'skip', op: n.id, row: a }; }
+    else if (!matched && n.preserved === 0) yield [...a, ...R.schema.map(() => null)];
   }
 }
 
 function* hashJoin(n: PlanNode, ctx: ExecCtx, param?: Param): Gen {
   const [B, P] = n.children;
-  const kb = n.keys![0].map((e) => compile(e, B.schema)), kp = n.keys![1].map((e) => compile(e, P.schema));
-  const ok = all(n.filters, n.schema);
+  const kb = n.keys![0].map((e) => compile(e, B.schema, ctx)), kp = n.keys![1].map((e) => compile(e, P.schema, ctx));
+  const ok = all(n.filters, n.semi ? [...B.schema, ...P.schema] : n.schema, ctx);
   const table = new Map<string, { row: Row; hit: boolean }[]>();
+  let sawNull = false, built = 0;
   const orphan: Row[] = []; // 键为 NULL 的保留行，不可能匹配，最后直接补 NULL 输出
   for (const x of exec(B, ctx, param)) {
     if (!isRow(x)) { yield x; continue; }
     const k = kb.map((f) => f(x) as Value);
-    if (k.some((v) => v === null)) { if (n.preserved === 0) orphan.push(x); continue; }
+    built++;
+    if (k.some((v) => v === null)) {
+      // NOT IN 的列表里有 NULL：谁都不能确定“不在其中”，结果必为空
+      if (n.semi === 'na') { sawNull = true; break; }
+      if (n.preserved === 0) orphan.push(x);
+      continue;
+    }
     const key = hashKey(k);
     const list = table.get(key);
     if (list) list.push({ row: x, hit: false });
@@ -173,7 +207,7 @@ function* hashJoin(n: PlanNode, ctx: ExecCtx, param?: Param): Gen {
     yield { t: 'build', op: n.id, bucket: bucketOf(key), key };
   }
   // 内连接时构建侧为空，结果必空，连探测侧都不用读
-  if (!table.size && n.preserved === undefined) return;
+  if (sawNull || (!table.size && n.preserved === undefined && (!n.semi || n.semi === 'semi'))) return;
   for (const x of exec(P, ctx, param)) {
     if (!isRow(x)) { yield x; continue; }
     const k = kp.map((f) => f(x) as Value);
@@ -184,11 +218,14 @@ function* hashJoin(n: PlanNode, ctx: ExecCtx, param?: Param): Gen {
       yield { t: 'probe', op: n.id, bucket: bucketOf(key), key, found: list.length };
       for (const e of list) {
         const row = [...e.row, ...x];
-        if (ok(row)) { matched = true; e.hit = true; yield row; }
+        if (ok(row)) { matched = true; e.hit = true; if (n.semi) break; yield row; }
         else yield { t: 'skip', op: n.id, row };
       }
     }
-    if (!matched && n.preserved === 1) yield [...B.schema.map(() => null), ...x];
+    if (n.semi) {
+      const unknown = n.semi === 'na' && built > 0 && k.some((v) => v === null);
+      if (matched === (n.semi === 'semi') && !unknown) yield x; else yield { t: 'skip', op: n.id, row: x };
+    } else if (!matched && n.preserved === 1) yield [...B.schema.map(() => null), ...x];
   }
   if (n.preserved === 0) {
     const nulls = P.schema.map(() => null);
@@ -197,8 +234,93 @@ function* hashJoin(n: PlanNode, ctx: ExecCtx, param?: Param): Gen {
   }
 }
 
+/** 内联视图：算出内层查询的输出列，再应用外层推给它的条件。 */
+function* view(n: PlanNode, ctx: ExecCtx, param?: Param): Gen {
+  const fs = n.items!.map((i) => compile(i.e, n.children[0].schema, ctx));
+  const ok = all(n.filters, n.schema, ctx);
+  for (const x of exec(n.children[0], ctx, param)) {
+    if (!isRow(x)) { yield x; continue; }
+    const row = fs.map((f) => f(x) as Value);
+    if (ok(row)) yield row; else yield { t: 'skip', op: n.id, row };
+  }
+}
+
+/** 窗口函数：收齐所有行，对每个窗口分区、排序、计算，再按第一个窗口的顺序输出。 */
+function* windowSort(n: PlanNode, ctx: ExecCtx, param?: Param): Gen {
+  const sch = n.children[0].schema;
+  const rows: Row[] = [];
+  for (const x of exec(n.children[0], ctx, param)) {
+    if (!isRow(x)) { yield x; continue; }
+    rows.push(x);
+    yield { t: 'sort', op: n.id, n: rows.length, done: false };
+  }
+  const out: Value[][] = rows.map(() => []);
+  let first: number[] | undefined;
+  for (const w of n.windows!) {
+    if (w.k !== 'fn' || !w.over) continue;
+    const { partition, order, frame } = w.over;
+    const pf = partition.map((e) => compile(e, sch, ctx)), of = order.map((o) => compile(o.e, sch, ctx)), af = w.args.map((e) => compile(e, sch, ctx));
+    const pk = rows.map((r) => pf.map((f) => f(r) as Value)), ok = rows.map((r) => of.map((f) => f(r) as Value));
+    const cmpP = (a: number, b: number) => { for (let i = 0; i < pf.length; i++) { const c = cmpValue(pk[a][i], pk[b][i]); if (c) return c; } return 0; };
+    const cmpO = (a: number, b: number) => {
+      for (let i = 0; i < of.length; i++) {
+        const x = ok[a][i], y = ok[b][i], d = order[i].desc;
+        if (x === y) continue;
+        if (x === null || y === null) return (x === null) === (order[i].nullsFirst ?? d) ? -1 : 1;
+        return (x < y ? -1 : 1) * (d ? -1 : 1);
+      }
+      return 0;
+    };
+    const idx = rows.map((_, i) => i).sort((a, b) => cmpP(a, b) || cmpO(a, b) || a - b);
+    first ??= idx;
+    for (let s = 0; s < idx.length;) {
+      let e = s + 1;
+      while (e < idx.length && cmpP(idx[s], idx[e]) === 0) e++;
+      const part = idx.slice(s, e), m = part.length;
+      const args = part.map((i) => af.map((f) => f(rows[i]) as Value));
+      let rank = 0, dense = 0, peerEnd = 0;
+      for (let i = 0; i < m; i++) {
+        if (i === 0 || cmpO(part[i - 1], part[i]) !== 0) { rank = i + 1; dense++; peerEnd = i; while (peerEnd + 1 < m && cmpO(part[i], part[peerEnd + 1]) === 0) peerEnd++; }
+        let v: Value;
+        switch (w.name) {
+          case 'ROW_NUMBER': v = i + 1; break;
+          case 'RANK': v = rank; break;
+          case 'DENSE_RANK': v = dense; break;
+          case 'NTILE': { const k = Math.max(1, Number(args[i][0])), q = Math.floor(m / k), r = m % k; v = i < r * (q + 1) ? Math.floor(i / (q + 1)) + 1 : r + Math.floor((i - r * (q + 1)) / Math.max(1, q)) + 1; break; }
+          case 'LAG': case 'LEAD': { const j = i + (w.name === 'LAG' ? -1 : 1) * Number(args[i][1] ?? 1); v = j >= 0 && j < m ? args[j][0] : args[i][2] ?? null; break; }
+          default: {
+            // 默认范围：有 ORDER BY 时从头到当前行（含并列的行），没有则是整个分区
+            let lo = 0, hi = order.length ? peerEnd : m - 1;
+            if (frame) {
+              const at = (f: typeof frame.lo, d: number, un: number) => (f.at === 'unbounded' ? un : f.at === 'offset' ? i + d * f.n : i);
+              lo = Math.max(0, at(frame.lo, frame.loDir, frame.loDir < 0 ? 0 : m));
+              hi = Math.min(m - 1, at(frame.hi, frame.hiDir, frame.hiDir < 0 ? -1 : m - 1));
+            }
+            v = w.name === 'FIRST_VALUE' ? (lo <= hi ? args[lo][0] : null) : w.name === 'LAST_VALUE' ? (lo <= hi ? args[hi][0] : null) : foldAgg(w.name, w.star ? null : args.slice(lo, hi + 1).map((a) => a[0]), hi - lo + 1, !!w.distinct);
+          }
+        }
+        out[part[i]].push(v);
+      }
+      s = e;
+    }
+  }
+  yield { t: 'sort', op: n.id, n: rows.length, done: true };
+  for (const i of first ?? []) yield [...rows[i], ...out[i]];
+}
+function foldAgg(name: string, vals: Value[] | null, count: number, distinct: boolean): Value {
+  if (!vals) return Math.max(0, count);
+  let xs = vals.filter((v) => v !== null);
+  if (distinct) xs = [...new Set(xs)];
+  if (name === 'COUNT') return xs.length;
+  if (!xs.length) return null;
+  if (name === 'MIN') return xs.reduce((a, b) => (cmpValue(a, b) <= 0 ? a : b));
+  if (name === 'MAX') return xs.reduce((a, b) => (cmpValue(a, b) >= 0 ? a : b));
+  const sum = (xs as number[]).reduce((a, b) => a + b, 0);
+  return cleanNumber(name === 'SUM' ? sum : sum / xs.length);
+}
+
 function* filter(n: PlanNode, ctx: ExecCtx, param?: Param): Gen {
-  const ok = all(n.filters, n.schema);
+  const ok = all(n.filters, n.schema, ctx);
   for (const x of exec(n.children[0], ctx, param)) {
     if (!isRow(x)) yield x;
     else if (ok(x)) yield x;
@@ -207,7 +329,7 @@ function* filter(n: PlanNode, ctx: ExecCtx, param?: Param): Gen {
 }
 
 function* sort(n: PlanNode, ctx: ExecCtx, param?: Param): Gen {
-  const keys = n.sort!.map((s) => ({ f: compile(s.e, n.schema), desc: s.desc, nf: s.nullsFirst }));
+  const keys = n.sort!.map((s) => ({ f: compile(s.e, n.schema, ctx), desc: s.desc, nf: s.nullsFirst }));
   let buf: { k: Value[]; row: Row; seq: number }[] = [];
   const cmp = (a: (typeof buf)[0], b: (typeof buf)[0]) => {
     for (let i = 0; i < keys.length; i++) {
@@ -241,10 +363,10 @@ function* sort(n: PlanNode, ctx: ExecCtx, param?: Param): Gen {
 interface Acc { n: number; sum: number; min: Value; max: Value; seen?: Set<Value> }
 function* aggregate(n: PlanNode, ctx: ExecCtx, param?: Param): Gen {
   const child = n.children[0];
-  const gf = n.groups!.map((g) => compile(g, child.schema));
+  const gf = n.groups!.map((g) => compile(g, child.schema, ctx));
   const aggs = n.aggs!.map((a) => {
     if (a.k !== 'fn') throw new SqlError('内部错误：不是聚合函数');
-    return { name: a.name, star: !!a.star, distinct: !!a.distinct, f: a.star ? () => 1 : compile(a.args[0], child.schema) };
+    return { name: a.name, star: !!a.star, distinct: !!a.distinct, f: a.star ? () => 1 : compile(a.args[0], child.schema, ctx) };
   });
   const fresh = (): Acc[] => aggs.map((a) => ({ n: 0, sum: 0, min: null, max: null, seen: a.distinct ? new Set() : undefined }));
   const groups = new Map<string, { key: Row; accs: Acc[]; count: number }>();
@@ -283,7 +405,7 @@ function* aggregate(n: PlanNode, ctx: ExecCtx, param?: Param): Gen {
 }
 
 function* distinct(n: PlanNode, ctx: ExecCtx, param?: Param): Gen {
-  const fs = n.items!.map((i) => compile(i.e, n.children[0].schema));
+  const fs = n.items!.map((i) => compile(i.e, n.children[0].schema, ctx));
   const seen = new Map<string, number>();
   for (const x of exec(n.children[0], ctx, param)) {
     if (!isRow(x)) { yield x; continue; }
@@ -309,7 +431,7 @@ function* stopkey(n: PlanNode, ctx: ExecCtx, param?: Param): Gen {
 }
 
 function* project(n: PlanNode, ctx: ExecCtx, param?: Param): Gen {
-  const fs = n.items!.map((i) => compile(i.e, n.children[0].schema));
+  const fs = n.items!.map((i) => compile(i.e, n.children[0].schema, ctx));
   for (const x of exec(n.children[0], ctx, param)) yield isRow(x) ? fs.map((f) => f(x) as Value) : x;
 }
 
@@ -365,8 +487,14 @@ function* treeEvents(op: number, ix: Index, g: Generator<BtEvent>, ctx: ExecCtx)
 const indexesOf = (ctx: ExecCtx, t: Table) => [...ctx.indexes.values()].filter((x) => x.table === t.name);
 
 /** INSERT：先落到表的数据块，再逐个维护索引。 */
-export function* insertRows(op: number, t: Table, rows: { row: Row; pos: number; end: number }[], ctx: ExecCtx): Gen {
+export function* insertRows(op: number, t: Table, rows: { row: Row; pos: number; end: number }[], ctx: ExecCtx, src?: { plan: PlanNode; map: (r: Row) => Row; pos: number; end: number }): Gen {
   yield { t: 'open', op };
+  if (src) {
+    // 先把来源查完再写，避免一边读同一张表一边往里插
+    const got: Row[] = [];
+    for (const x of exec(src.plan, ctx)) { if (isRow(x)) got.push(src.map(x)); else yield x; }
+    rows = got.map((row) => ({ row, pos: src.pos, end: src.end }));
+  }
   for (const r of rows) {
     const row = checkRow(t, r.row, r);
     const size = rowBytes(row);
@@ -398,7 +526,7 @@ function* modify(n: PlanNode, ctx: ExecCtx): Gen {
   const at = child.schema;
   const pick = t.columns.map((c) => at.findIndex((s) => s.key === `${n.alias}.${c.name}`));
   const ridAt = at.findIndex((s) => s.key === `${n.alias}.$RID`);
-  const sets = (n.items ?? []).map((i) => ({ at: t.columns.findIndex((c) => c.name === i.name), f: compile(i.e, at), e: i.e }));
+  const sets = (n.items ?? []).map((i) => ({ at: t.columns.findIndex((c) => c.name === i.name), f: compile(i.e, at, ctx), e: i.e }));
   const work = targets.map((x) => {
     const old = pick.map((i) => x[i]);
     const row = [...old];
