@@ -1,4 +1,4 @@
-import { cleanName, decodeText, inferCsv, quoteName, type Database } from '../engine';
+import { cleanName, decodeText, inferCsv, quoteName, typeText, type Database } from '../engine';
 import { h, fill, toast } from './dom';
 import { mountTree } from './treeview';
 
@@ -37,7 +37,7 @@ export function dictionaryView(el: HTMLElement, db: Database, act: DictActions) 
         h('header', null, h('h2', null, t.name, h('small', null, t.comment)), h('button', { onclick: () => act.run(`SELECT * FROM ${quoteName(t.name)} FETCH FIRST 50 ROWS ONLY`) }, '看数据')),
         h('p.meta', null, `${t.rowCount.toLocaleString('en-US')} 行，${t.pages.length} 个数据块`, t.stats ? `，平均行长 ${t.stats.avgRow} 字节` : '，还没有统计信息', t.stats?.histogram ? '，有直方图' : '', t.modified ? h('b.warn', null, `，统计之后改动了 ${t.modified} 行`) : null),
         h('table.mini', null, h('tr', null, h('th', null, '列'), h('th', null, '类型'), h('th', null, '不同值'), h('th', null, 'NULL'), h('th', null, '范围')),
-          t.columns.map((c) => { const s = t.stats?.cols[c.name]; return h('tr', null, h('td', null, h('code', null, c.name), pk.includes(c.name) ? h('span.tag', null, '主键') : null, h('small', null, c.comment ?? '')), h('td', null, c.type + (c.type === 'VARCHAR2' ? `(${c.size})` : ''), c.notNull ? h('small', null, '非空') : null), h('td.num', null, s?.ndv ?? '—'), h('td.num', null, s?.nulls ?? '—'), h('td', null, s && s.min !== null ? `${s.min} ～ ${s.max}` : '—')); })),
+          t.columns.map((c) => { const s = t.stats?.cols[c.name]; return h('tr', null, h('td', null, h('code', null, c.name), pk.includes(c.name) ? h('span.tag', null, '主键') : null, h('small', null, c.comment ?? '')), h('td', null, typeText(c), c.notNull ? h('small', null, '非空') : null), h('td.num', null, s?.ndv ?? '—'), h('td.num', null, s?.nulls ?? '—'), h('td', null, s && s.min !== null ? `${s.min} ～ ${s.max}` : '—')); })),
         ixs.length ? h('table.mini', null, h('tr', null, h('th', null, '索引'), h('th', null, '层高'), h('th', null, '叶子块'), h('th', null, '不同键'), h('th', null, '聚簇因子'), h('th')), chips) : null, tree);
     })), tables.length ? null : h('p.empty', null, '一张表都没有了。点上面的「重置为示例数据」恢复。'));
 }

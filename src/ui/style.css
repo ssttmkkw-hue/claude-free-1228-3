@@ -111,7 +111,7 @@ main { flex: 1; min-height: 0; }
 table { border-collapse: collapse; }
 .res { font-size: 13px; min-width: 100%; }
 .res th { position: sticky; top: 0; background: var(--brand-soft); text-align: left; font: 600 12px var(--mono); padding: 5px 12px; white-space: nowrap; }
-.res td { padding: 4px 12px; border-bottom: 1px solid var(--line-2); white-space: nowrap; }
+.res td { padding: 4px 12px; border-bottom: 1px solid var(--line-2); white-space: pre; }
 .res .num, .mini .num { text-align: right; font-variant-numeric: tabular-nums; }
 .res tr.pending { opacity: .22; }
 .nul { color: var(--ink-3); font-size: 11px; }

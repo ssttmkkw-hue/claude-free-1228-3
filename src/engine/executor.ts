@@ -1,12 +1,12 @@
 import type { Expr } from './ast';
 import { type Bound, type BtEvent } from './btree';
 import { indexable, keyOf, type Index, type Table } from './catalog';
-import { compile, type Fn, type RunEnv, type Slot } from './expr';
+import { compile, PRIOR, type Fn, type RunEnv, type Slot } from './expr';
 import type { PlanNode } from './plan';
 import { BLOCK_SIZE, BufferPool, fits, makeRid, ridPage, ridSlot, rowBytes, type HeapPage } from './storage';
 import { bucketOf, hashKey, type Ev } from './trace';
 import { isDate } from './parser';
-import { cleanNumber, cmpValue, parseNum, SqlError, type Column, type Row, type Value } from './types';
+import { cleanNumber, cmpValue, parseNum, SqlError, typeText, type Column, type Row, type Value } from './types';
 
 export interface ExecCtx extends RunEnv {
   /** 子查询编号 → 子计划 */
@@ -79,6 +79,7 @@ function impl(n: PlanNode, ctx: ExecCtx, param?: Param): Gen {
   switch (n.op) {
     case 'DUAL': return dual(n, ctx);
     case 'VIEW': return view(n, ctx, param);
+    case 'CONNECT_BY': return connectBy(n, ctx);
     case 'WINDOW': return windowSort(n, ctx, param);
     case 'TABLE_FULL': return tableFull(n, ctx);
     case 'INDEX_SCAN': return indexScan(n, ctx, param);
@@ -181,18 +182,29 @@ function* tableByRowid(n: PlanNode, ctx: ExecCtx, param?: Param): Gen {
 function* nestedLoops(n: PlanNode, ctx: ExecCtx, param?: Param): Gen {
   const [L, R] = n.children;
   const ok = all(n.filters, n.semi ? [...L.schema, ...R.schema] : n.schema, ctx);
+  const keepL = n.preserved === 0 || n.preserved === 'both', keepR = n.preserved === 1 || n.preserved === 'both';
+  // 要保留内层时，内层不会参数化，每一遍的行和次序都相同，所以用序号就能记住谁匹配过
+  const hit = new Set<number>();
   for (const a of exec(L, ctx, param)) {
     if (!isRow(a)) { yield a; continue; }
-    let matched = false;
+    let matched = false, at = -1;
     for (const b of exec(R, ctx, { row: a, schema: L.schema })) {
       if (!isRow(b)) { yield b; continue; }
+      at++;
       const row = [...a, ...b];
-      if (ok(row)) { matched = true; if (n.semi) break; yield row; }
+      if (ok(row)) { matched = true; if (keepR) hit.add(at); if (n.semi) break; yield row; }
       else if (ctx.tap.full) ctx.tap.skip(n.id);
       else yield { t: 'skip', op: n.id, row };
     }
     if (n.semi) { if (matched === (n.semi === 'semi')) yield a; else yield { t: 'skip', op: n.id, row: a }; }
-    else if (!matched && n.preserved === 0) yield [...a, ...R.schema.map(() => null)];
+    else if (!matched && keepL) yield [...a, ...R.schema.map(() => null)];
+  }
+  if (!keepR) return;
+  let at = -1;
+  const nulls = L.schema.map(() => null);
+  for (const b of exec(R, ctx, param)) {
+    if (!isRow(b)) yield b;
+    else if (!hit.has(++at)) yield [...nulls, ...b];
   }
 }
 
@@ -201,6 +213,7 @@ function* hashJoin(n: PlanNode, ctx: ExecCtx, param?: Param): Gen {
   const kb = n.keys![0].map((e) => compile(e, B.schema, ctx)), kp = n.keys![1].map((e) => compile(e, P.schema, ctx));
   const ok = all(n.filters, n.semi ? [...B.schema, ...P.schema] : n.schema, ctx);
   const table = new Map<string, { row: Row; hit: boolean }[]>();
+  const keepB = n.preserved === 0 || n.preserved === 'both', keepP = n.preserved === 1 || n.preserved === 'both';
   let sawNull = false, built = 0;
   const orphan: Row[] = []; // 键为 NULL 的保留行，不可能匹配，最后直接补 NULL 输出
   for (const x of exec(B, ctx, param)) {
@@ -210,7 +223,7 @@ function* hashJoin(n: PlanNode, ctx: ExecCtx, param?: Param): Gen {
     if (k.some((v) => v === null)) {
       // NOT IN 的列表里有 NULL：谁都不能确定“不在其中”，结果必为空
       if (n.semi === 'na') { sawNull = true; break; }
-      if (n.preserved === 0) orphan.push(x);
+      if (keepB) orphan.push(x);
       continue;
     }
     const key = hashKey(k);
@@ -238,9 +251,9 @@ function* hashJoin(n: PlanNode, ctx: ExecCtx, param?: Param): Gen {
     if (n.semi) {
       const unknown = n.semi === 'na' && built > 0 && k.some((v) => v === null);
       if (matched === (n.semi === 'semi') && !unknown) yield x; else yield { t: 'skip', op: n.id, row: x };
-    } else if (!matched && n.preserved === 1) yield [...B.schema.map(() => null), ...x];
+    } else if (!matched && keepP) yield [...B.schema.map(() => null), ...x];
   }
-  if (n.preserved === 0) {
+  if (keepB) {
     const nulls = P.schema.map(() => null);
     for (const list of table.values()) for (const e of list) if (!e.hit) yield [...e.row, ...nulls];
     for (const r of orphan) yield [...r, ...nulls];
@@ -325,6 +338,80 @@ function* view(n: PlanNode, ctx: ExecCtx, param?: Param): Gen {
     if (!isRow(x)) { yield x; continue; }
     const row = fs.map((f) => f(x) as Value);
     if (ok(row)) yield row; else yield { t: 'skip', op: n.id, row };
+  }
+}
+
+/**
+ * 层次查询。先找根，再对树上的每一行执行一次右侧子计划，找它的直接下级，深度优先输出。
+ * 用显式的栈而不是递归：CONNECT BY LEVEL <= 100000 这样的写法会有十万层。
+ */
+function* connectBy(n: PlanNode, ctx: ExecCtx): Gen {
+  const [S, C] = n.children, h = n.hier!;
+  const slots = (from: Slot[]) => h.base.map((b) => from.findIndex((s) => s.key === b.key));
+  const pickS = slots(S.schema), pickC = slots(C.schema);
+  const up: Slot[] = [...h.base.map((s) => ({ ...s, key: PRIOR + s.key })), { key: 'LEVEL', name: 'LEVEL', type: 'NUMBER' }];
+  const gate = all(h.gates, up, ctx), ok = all(h.rest, [...up, ...C.schema], ctx);
+  const own: Slot[] = [...h.base, ...up];
+  const priors = h.priors.map((k) => up.findIndex((s) => s.key === k));
+  const funcs = h.funcs.map((e) => { const f = e as Expr & { k: 'fn' }; return { path: f.name === 'SYS_CONNECT_BY_PATH', f: compile(f.args[0], own, ctx), sep: f.args[1]?.k === 'lit' ? String(f.args[1].v) : '' }; });
+  const keys = h.siblings.map((o) => ({ f: compile(o.e, h.base, ctx), desc: o.desc, nf: o.nullsFirst ?? o.desc }));
+  const sorted = (rows: Row[]) => {
+    if (!keys.length) return rows;
+    const ks = rows.map((r) => keys.map((k) => k.f(r) as Value));
+    const cmp = (a: number, b: number) => {
+      for (let i = 0; i < keys.length; i++) {
+        const x = ks[a][i], y = ks[b][i];
+        if (x === y) continue;
+        if (x === null || y === null) return (x === null) === keys[i].nf ? -1 : 1;
+        return (x < y ? -1 : 1) * (keys[i].desc ? -1 : 1);
+      }
+      return a - b;
+    };
+    return rows.map((_, i) => i).sort(cmp).map((i) => rows[i]);
+  };
+  interface Node { row: Row; id: string; level: number; vals: Value[]; up: Node | null }
+  const none: Row = h.base.map(() => null);
+  const make = (row: Row, parent: Node | null): Node => {
+    const level = (parent?.level ?? 0) + 1;
+    const w = [...row, ...(parent?.row ?? none), level];
+    const vals = funcs.map((x, i): Value => {
+      if (x.path) return `${parent?.vals[i] ?? ''}${x.sep}${x.f(w) ?? ''}`;
+      return parent ? parent.vals[i] : (x.f(w) as Value);
+    });
+    return { row, id: h.check ? hashKey(row) : '', level, vals, up: parent };
+  };
+
+  const roots: Row[] = [];
+  for (const x of exec(S, ctx)) { if (isRow(x)) roots.push(pickS.map((i) => x[i])); else yield x; }
+  const stack: Node[] = [];
+  const push = (rows: Row[], parent: Node | null) => { const s = sorted(rows); for (let i = s.length - 1; i >= 0; i--) stack.push(make(s[i], parent)); };
+  push(roots, null);
+  while (stack.length) {
+    const cur = stack.pop()!;
+    const p: Row = [...cur.row, cur.level + 1];
+    const kids: Row[] = [];
+    let cycle = 0;
+    if (gate(p)) {
+      for (const x of exec(C, ctx, { row: p, schema: up })) {
+        if (!isRow(x)) { yield x; continue; }
+        if (h.rest.length && !ok([...p, ...x])) { if (ctx.tap.full) ctx.tap.skip(n.id); else yield { t: 'skip', op: n.id, row: x }; continue; }
+        const row = pickC.map((i) => x[i]);
+        if (h.check) {
+          const id = hashKey(row);
+          let a: Node | null = cur;
+          while (a && a.id !== id) a = a.up;
+          if (a) {
+            if (!h.nocycle) throw new SqlError('层次数据里有环：某一行的下级又是它自己的上级', 0, 1, '写成 CONNECT BY NOCYCLE 可以跳过环；再配合 CONNECT_BY_ISCYCLE = 1 找出是哪一行造成的。', 'ORA-01436');
+            cycle = 1;
+            continue;
+          }
+        }
+        kids.push(row);
+      }
+    }
+    const parent: Row = [...(cur.up?.row ?? none), cur.level];
+    yield [...cur.row, ...priors.map((i) => parent[i]), cur.level, kids.length ? 0 : 1, cycle, ...cur.vals];
+    push(kids, cur);
   }
 }
 
@@ -443,16 +530,16 @@ function* sort(n: PlanNode, ctx: ExecCtx, param?: Param): Gen {
   for (const e of buf) yield e.row;
 }
 
-interface Acc { n: number; sum: number; min: Value; max: Value; seen?: Set<Value> }
+interface Acc { list?: { v: string; k: Value[] }[]; n: number; sum: number; min: Value; max: Value; seen?: Set<Value> }
 function* aggregate(n: PlanNode, ctx: ExecCtx, param?: Param): Gen {
   const child = n.children[0];
   const gf = n.groups!.map((g) => compile(g, child.schema, ctx));
   const aggs = n.aggs!.map((a) => {
     if (a.k !== 'fn') throw new SqlError('内部错误：不是聚合函数');
-    return { name: a.name, star: !!a.star, distinct: !!a.distinct, f: a.star ? () => 1 : compile(a.args[0], child.schema, ctx) };
+    return { name: a.name, star: !!a.star, distinct: !!a.distinct, f: a.star ? () => 1 : compile(a.args[0], child.schema, ctx), sep: a.args[1] && compile(a.args[1], child.schema, ctx), order: a.within?.map((o) => ({ f: compile(o.e, child.schema, ctx), desc: o.desc, nf: o.nullsFirst ?? o.desc })) ?? [] };
   });
-  const fresh = (): Acc[] => aggs.map((a) => ({ n: 0, sum: 0, min: null, max: null, seen: a.distinct ? new Set() : undefined }));
-  const groups = new Map<string, { key: Row; accs: Acc[]; count: number }>();
+  const fresh = (): Acc[] => aggs.map((a) => ({ n: 0, sum: 0, min: null, max: null, seen: a.distinct ? new Set() : undefined, list: a.name === 'LISTAGG' ? [] : undefined }));
+  const groups = new Map<string, { key: Row; accs: Acc[]; count: number; sep?: Map<number, string> }>();
   if (n.op === 'SCALAR_AGG') groups.set('', { key: [], accs: fresh(), count: 0 }); // 没有输入行也要输出一行
   for (const x of exec(child, ctx, param)) {
     if (!isRow(x)) { yield x; continue; }
@@ -467,6 +554,7 @@ function* aggregate(n: PlanNode, ctx: ExecCtx, param?: Param): Gen {
       if (v === null) return; // 聚合函数忽略 NULL
       if (c.seen) { if (c.seen.has(v)) return; c.seen.add(v); }
       c.n++;
+      if (c.list) { c.list.push({ v: String(v), k: a.order.map((o) => o.f(x) as Value) }); if (!g.sep) g.sep = new Map(); if (!g.sep.has(i)) g.sep.set(i, String(a.sep?.(x) ?? '')); return; }
       if (typeof v === 'number') c.sum += v;
       if (c.min === null || cmpValue(v, c.min) < 0) c.min = v;
       if (c.max === null || cmpValue(v, c.max) > 0) c.max = v;
@@ -481,10 +569,25 @@ function* aggregate(n: PlanNode, ctx: ExecCtx, param?: Param): Gen {
         case 'SUM': return c.n ? cleanNumber(c.sum) : null;
         case 'AVG': return c.n ? cleanNumber(c.sum / c.n) : null;
         case 'MIN': return c.min;
+        case 'LISTAGG': return c.list!.length ? listAgg(c.list!, a.order, g.sep!.get(i)!) : null;
         default: return c.max;
       }
     })];
   }
+}
+
+function listAgg(list: { v: string; k: Value[] }[], order: { desc: boolean; nf: boolean }[], sep: string): string {
+  const s = list.map((e, i) => ({ ...e, i })).sort((a, b) => {
+    for (let i = 0; i < order.length; i++) {
+      const x = a.k[i], y = b.k[i];
+      if (x === y) continue;
+      if (x === null || y === null) return (x === null) === order[i].nf ? -1 : 1;
+      return (x < y ? -1 : 1) * (order[i].desc ? -1 : 1);
+    }
+    return a.i - b.i;
+  }).map((e) => e.v).join(sep);
+  if (s.length > 4000) throw new SqlError(`LISTAGG 拼出来的字符串太长：${s.length} 个字符，最多 4000`, 0, 1, '分组分得再细一点，或先过滤掉不需要的行。', 'ORA-01489');
+  return s;
 }
 
 function* distinct(n: PlanNode, ctx: ExecCtx, param?: Param): Gen {
@@ -505,8 +608,9 @@ function* stopkey(n: PlanNode, ctx: ExecCtx, param?: Param): Gen {
   const skip = n.offset ?? 0, limit = n.limit ?? Infinity;
   if (limit <= 0) { yield { t: 'stop', op: n.id, n: 0 }; return; }
   let i = 0;
-  for (const x of exec(n.children[0], ctx, param)) {
-    if (!isRow(x)) { yield x; continue; }
+  for (const y of exec(n.children[0], ctx, param)) {
+    if (!isRow(y)) { yield y; continue; }
+    const x = n.numbered ? [...y, i + 1] : y;
     if (i++ < skip) { yield { t: 'skip', op: n.id, row: x }; continue; }
     yield x;
     if (i >= skip + limit) { yield { t: 'stop', op: n.id, n: i - skip }; return; }
@@ -534,6 +638,11 @@ export function checkRow(t: Table, row: Row, at: { pos: number; end: number }): 
         const n = parseNum(v);
         if (n === null) throw new SqlError(`${c.name} 是数字列，'${v}' 无法转换`, at.pos, at.end, '检查 VALUES 的顺序是否和列对应。', 'ORA-01722');
         v = n;
+      }
+      if (c.scale !== undefined) {
+        const p = 10 ** c.scale;
+        v = cleanNumber((Math.sign(v) * Math.round(cleanNumber(Math.abs(v) * p))) / p) || 0;
+        if (c.prec !== undefined && Math.abs(v) >= 10 ** (c.prec - c.scale)) throw new SqlError(`${c.name} 的值 ${row[i]} 超出了 ${typeText(c)} 的精度`, at.pos, at.end, `整数部分最多 ${Math.max(0, c.prec - c.scale)} 位。`, 'ORA-01438');
       }
     } else if (c.type === 'DATE') {
       if (typeof v !== 'string' || !isDate(v)) throw new SqlError(`${c.name} 是日期列，${v} 不是有效日期`, at.pos, at.end, "写成 DATE '2024-01-31'。", 'ORA-01861');

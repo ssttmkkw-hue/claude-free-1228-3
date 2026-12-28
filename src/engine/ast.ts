@@ -3,16 +3,16 @@ import type { Column, ExprType, Value } from './types';
 interface Pos { pos: number; end: number; type?: ExprType }
 export type Expr =
   | ({ k: 'lit'; v: Value } & Pos)
-  | ({ k: 'col'; table?: string; name: string; /** 引用外层查询的列（相关子查询） */ outer?: boolean } & Pos)
+  | ({ k: 'col'; table?: string; name: string; /** 引用外层查询的列（相关子查询） */ outer?: boolean; /** 带 Oracle 旧式外连接记号 (+) */ plus?: boolean } & Pos)
   | ({ k: 'star'; table?: string } & Pos)
   | ({ k: 'bin'; op: string; l: Expr; r: Expr } & Pos)
-  | ({ k: 'un'; op: 'NOT' | '-'; e: Expr } & Pos)
+  | ({ k: 'un'; op: 'NOT' | '-' | 'PRIOR'; e: Expr } & Pos)
   | ({ k: 'in'; e: Expr; list: Expr[]; not: boolean } & Pos)
   | ({ k: 'between'; e: Expr; lo: Expr; hi: Expr; not: boolean } & Pos)
-  | ({ k: 'like'; e: Expr; pat: Expr; not: boolean } & Pos)
+  | ({ k: 'like'; e: Expr; pat: Expr; not: boolean; /** ESCAPE 指定的转义符 */ esc?: string } & Pos)
   | ({ k: 'isnull'; e: Expr; not: boolean } & Pos)
   | ({ k: 'case'; whens: { c: Expr; v: Expr }[]; els?: Expr } & Pos)
-  | ({ k: 'fn'; name: string; args: Expr[]; star?: boolean; distinct?: boolean; implicit?: boolean; over?: Window } & Pos)
+  | ({ k: 'fn'; name: string; args: Expr[]; star?: boolean; distinct?: boolean; implicit?: boolean; over?: Window; /** LISTAGG 的 WITHIN GROUP (ORDER BY …) */ within?: OrderItem[] } & Pos)
   /** 子查询。x 只在 IN 形式里出现；refs 是它用到的外层列，规划后由 id 找到子计划 */
   | ({ k: 'sub'; kind: 'scalar' | 'exists' | 'in'; q: SelectStmt; x?: Expr; not: boolean; id?: number; refs?: Expr[]; text: string } & Pos);
 
@@ -20,9 +20,11 @@ export type FrameEdge = { at: 'unbounded' | 'current' } | { at: 'offset'; n: num
 export interface Window { partition: Expr[]; order: OrderItem[]; frame?: { lo: FrameEdge; hi: FrameEdge; loDir: 1 | -1; hiDir: 1 | -1 } }
 
 export interface SelectItem { e: Expr; alias?: string }
-export interface TableRef { name: string; alias: string; join: 'first' | 'cross' | 'inner' | 'left'; on?: Expr; sub?: SelectStmt; pos: number; end: number }
+export interface TableRef { name: string; alias: string; join: 'first' | 'cross' | 'inner' | 'left' | 'right' | 'full'; on?: Expr; using?: { name: string; pos: number; end: number }[]; sub?: SelectStmt; pos: number; end: number }
 export interface OrderItem { e: Expr; desc: boolean; nullsFirst?: boolean }
 export interface Hint { name: string; args: string[] }
+
+export interface Hier { start?: Expr; connect: Expr; nocycle: boolean; siblings: OrderItem[]; pos: number; end: number }
 
 export type SetOpName = 'UNION' | 'UNION ALL' | 'INTERSECT' | 'MINUS';
 export interface SelectStmt {
@@ -34,6 +36,8 @@ export interface SelectStmt {
   items: SelectItem[];
   from: TableRef[];
   where?: Expr;
+  /** 层次查询 */
+  hier?: Hier;
   groupBy: Expr[];
   having?: Expr;
   orderBy: OrderItem[];
@@ -51,11 +55,11 @@ export type Stmt =
   | { k: 'update'; from: TableRef; sets: { col: string; e: Expr; pos: number; end: number }[]; where?: Expr; hints: Hint[]; pos: number; end: number }
   | { k: 'createTable'; name: string; cols: Column[]; pk?: string[]; uniques: string[][]; pos: number; end: number }
   | { k: 'createIndex'; name: string; table: string; tpos: number; cols: { name: string; /** 函数索引的表达式；普通列没有 */ e?: Expr; pos: number; end: number }[]; unique: boolean; fanout?: number; pos: number; end: number }
-  | { k: 'dropTable' | 'dropIndex'; name: string; pos: number; end: number }
+  | { k: 'dropTable' | 'dropIndex' | 'truncate'; name: string; pos: number; end: number }
   | { k: 'analyze'; table?: string; histogram: boolean; pos: number; end: number }
   | { k: 'flush'; pos: number; end: number };
 
-export const AGGS = new Set(['COUNT', 'SUM', 'AVG', 'MIN', 'MAX']);
+export const AGGS = new Set(['COUNT', 'SUM', 'AVG', 'MIN', 'MAX', 'LISTAGG']);
 export const isAgg = (e: Expr) => e.k === 'fn' && AGGS.has(e.name) && !e.over;
 export const isWindow = (e: Expr) => e.k === 'fn' && !!e.over;
 
@@ -68,7 +72,7 @@ export function kids(e: Expr): Expr[] {
     case 'between': return [e.e, e.lo, e.hi];
     case 'like': return [e.e, e.pat];
     case 'case': return [...e.whens.flatMap((w) => [w.c, w.v]), ...(e.els ? [e.els] : [])];
-    case 'fn': return e.over ? [...e.args, ...e.over.partition, ...e.over.order.map((o) => o.e)] : e.args;
+    case 'fn': return e.over ? [...e.args, ...e.over.partition, ...e.over.order.map((o) => o.e)] : e.within ? [...e.args, ...e.within.map((o) => o.e)] : e.args;
     case 'sub': return [...(e.x ? [e.x] : []), ...(e.refs ?? [])];
     default: return [];
   }
@@ -90,7 +94,7 @@ export function mapExpr(e: Expr, f: (e: Expr) => Expr): Expr {
     case 'between': n = { ...e, e: m(e.e), lo: m(e.lo), hi: m(e.hi) }; break;
     case 'like': n = { ...e, e: m(e.e), pat: m(e.pat) }; break;
     case 'case': n = { ...e, whens: e.whens.map((w) => ({ c: m(w.c), v: m(w.v) })), els: e.els && m(e.els) }; break;
-    case 'fn': n = { ...e, args: e.args.map(m), over: e.over && { ...e.over, partition: e.over.partition.map(m), order: e.over.order.map((o) => ({ ...o, e: m(o.e) })) } }; break;
+    case 'fn': n = { ...e, args: e.args.map(m), within: e.within?.map((o) => ({ ...o, e: m(o.e) })), over: e.over && { ...e.over, partition: e.over.partition.map(m), order: e.over.order.map((o) => ({ ...o, e: m(o.e) })) } }; break;
     case 'sub': n = { ...e, x: e.x && m(e.x), refs: e.refs?.map(m) }; break;
     default: n = { ...e };
   }
@@ -115,22 +119,23 @@ export function exprText(e: Expr): string {
     case 'col': return e.table ? `${e.table}.${e.name}` : e.name;
     case 'star': return e.table ? `${e.table}.*` : '*';
     case 'bin': return `${p(e.l, PREC[e.op])} ${e.op} ${p(e.r, PREC[e.op] + 1)}`;
-    case 'un': return e.op === 'NOT' ? `NOT ${p(e.e, 4)}` : `-${p(e.e, 7)}`;
+    case 'un': return e.op === 'NOT' ? `NOT ${p(e.e, 4)}` : e.op === 'PRIOR' ? `PRIOR ${p(e.e, 7)}` : `-${p(e.e, 7)}`;
     case 'in': return `${p(e.e, 5)} ${e.not ? 'NOT ' : ''}IN (${e.list.map(exprText).join(', ')})`;
     case 'between': return `${p(e.e, 5)} ${e.not ? 'NOT ' : ''}BETWEEN ${p(e.lo, 5)} AND ${p(e.hi, 5)}`;
-    case 'like': return `${p(e.e, 5)} ${e.not ? 'NOT ' : ''}LIKE ${p(e.pat, 5)}`;
+    case 'like': return `${p(e.e, 5)} ${e.not ? 'NOT ' : ''}LIKE ${p(e.pat, 5)}${e.esc ? ` ESCAPE '${e.esc.replace(/'/g, "''")}'` : ''}`;
     case 'isnull': return `${p(e.e, 5)} IS ${e.not ? 'NOT ' : ''}NULL`;
     case 'case': return `CASE ${e.whens.map((w) => `WHEN ${exprText(w.c)} THEN ${exprText(w.v)}`).join(' ')}${e.els ? ` ELSE ${exprText(e.els)}` : ''} END`;
-    case 'fn': return `${e.name}(${e.star ? '*' : (e.distinct ? 'DISTINCT ' : '') + e.args.map(exprText).join(', ')})${e.over ? ` OVER (${windowText(e.over)})` : ''}`;
+    case 'fn': return `${e.name}(${e.star ? '*' : (e.distinct ? 'DISTINCT ' : '') + e.args.map(exprText).join(', ')})${e.within ? ` WITHIN GROUP (ORDER BY ${orderText(e.within)})` : ''}${e.over ? ` OVER (${windowText(e.over)})` : ''}`;
     case 'sub': return e.kind === 'exists' ? `${e.not ? 'NOT ' : ''}EXISTS (${e.text})` : e.kind === 'in' ? `${p(e.x!, 5)} ${e.not ? 'NOT ' : ''}IN (${e.text})` : `(${e.text})`;
   }
 }
 
+const orderText = (os: OrderItem[]) => os.map((o) => exprText(o.e) + (o.desc ? ' DESC' : '') + (o.nullsFirst === undefined || o.nullsFirst === o.desc ? '' : o.nullsFirst ? ' NULLS FIRST' : ' NULLS LAST')).join(', ');
 function windowText(w: Window): string {
   const edge = (f: FrameEdge, d: number) => (f.at === 'current' ? 'CURRENT ROW' : `${f.at === 'offset' ? f.n : 'UNBOUNDED'} ${d < 0 ? 'PRECEDING' : 'FOLLOWING'}`);
   return [
     w.partition.length ? `PARTITION BY ${w.partition.map(exprText).join(', ')}` : '',
-    w.order.length ? `ORDER BY ${w.order.map((o) => exprText(o.e) + (o.desc ? ' DESC' : '') + (o.nullsFirst === undefined || o.nullsFirst === o.desc ? '' : o.nullsFirst ? ' NULLS FIRST' : ' NULLS LAST')).join(', ')}` : '',
+    w.order.length ? `ORDER BY ${orderText(w.order)}` : '',
     w.frame ? `ROWS BETWEEN ${edge(w.frame.lo, w.frame.loDir)} AND ${edge(w.frame.hi, w.frame.hiDir)}` : '',
   ].filter(Boolean).join(' ');
 }
@@ -144,6 +149,10 @@ export function conjuncts(e: Expr | undefined): Expr[] {
 /** 表达式引用了本层的哪些表别名（绑定之后才有意义）。外层查询的列在这里相当于常量，不算。 */
 export function tablesOf(e: Expr): Set<string> {
   const s = new Set<string>();
-  walk(e, (x) => x.k === 'col' && x.table && !x.outer && s.add(x.table));
+  walk(e, (x) => {
+    if (x.k !== 'col' || x.outer) return;
+    if (x.table) s.add(x.table);
+    else if (x.table === undefined && x.name === 'LEVEL') s.add('LEVEL'); // 层次查询的伪列，每一层都不同，不能当常量
+  });
   return s;
 }

@@ -1,4 +1,4 @@
-import { BLOCK_SIZE, COST, exprText, toCsv, fmtNum, HASH_BUCKETS, walkPlan, type Expr, type OptTrace, type PlanNode, type RunResult, type SelectStmt, type Stmt, type Token } from '../engine';
+import { BLOCK_SIZE, COST, exprText, toCsv, fmtNum, HASH_BUCKETS, typeText, walkPlan, type Expr, type OptTrace, type PlanNode, type RunResult, type SelectStmt, type Stmt, type Token } from '../engine';
 import { clip, esc, fill, h, toast } from './dom';
 import { describe, type Frame } from './replay';
 
@@ -102,7 +102,7 @@ export function optPanel(el: HTMLElement, opt: OptTrace | undefined, onCompare: 
       h('div.cbar', { style: `width:${Math.max(1.5, (Math.log1p(c.cost) / Math.log1p(max)) * 100)}%` }),
       h('div.cmain', null, h('b', null, fmtNum(c.cost)), h('code', null, c.summary), i > 0 ? h('button.link', { onclick: () => onCompare(c.hint), title: c.hint }, '与胜者对比') : h('span.tag', null, '选中')),
       h('p', null, c.reason)))),
-    h('p.legend', null, '记号：⟳ 嵌套循环（左驱动右），# 哈希连接（左侧建表），⋈ 排序合并连接。横条按对数刻度。'),
+    h('p.legend', null, '记号：⟳ 嵌套循环（左驱动右），# 哈希连接（左侧建表），⋈ 排序合并连接，↳ 逐层找下级。横条按对数刻度。'),
     opt.rewrites.length ? [h('h3', null, '查询改写'), h('ul.notes', null, opt.rewrites.map((w) => h('li', null, w)))] : null,
     opt.rels.map((r) => [
       h('h3', null, `${r.table}${r.alias !== r.table ? ' ' + r.alias : ''} 的访问路径`, h('small', null, `${r.rows.toLocaleString('en-US')} 行，${r.blocks} 块；过滤后预计剩 ${fmtNum(r.estRows)} 行`)),
@@ -129,7 +129,7 @@ function exprTree(e: Expr): T {
     case 'like': return { t: '模式', v: e.not ? 'NOT LIKE' : 'LIKE', c: [e.e, e.pat].map(exprTree), at };
     case 'isnull': return { t: '判空', v: e.not ? 'IS NOT NULL' : 'IS NULL', c: [exprTree(e.e)], at };
     case 'case': return { t: '分支', v: 'CASE', c: [...e.whens.map((w): T => ({ t: 'WHEN', c: [exprTree(w.c), exprTree(w.v)] })), ...(e.els ? [{ t: 'ELSE', c: [exprTree(e.els)] }] : [])], at };
-    case 'fn': return { t: '函数', v: e.name + (e.star ? '(*)' : e.distinct ? ' DISTINCT' : ''), c: [...e.args.map(exprTree), ...(e.over ? [{ t: '窗口', v: 'OVER', c: [...(e.over.partition.length ? [{ t: '分区', v: 'PARTITION BY', c: e.over.partition.map(exprTree) }] : []), ...(e.over.order.length ? [{ t: '排序', v: 'ORDER BY', c: e.over.order.map((o): T => ({ t: o.desc ? '降序' : '升序', c: [exprTree(o.e)] })) }] : [])] }] : [])], at };
+    case 'fn': return { t: '函数', v: e.name + (e.star ? '(*)' : e.distinct ? ' DISTINCT' : ''), c: [...e.args.map(exprTree), ...(e.within ? [{ t: '组内排序', v: 'WITHIN GROUP', c: e.within.map((o): T => ({ t: o.desc ? '降序' : '升序', c: [exprTree(o.e)] })) }] : []), ...(e.over ? [{ t: '窗口', v: 'OVER', c: [...(e.over.partition.length ? [{ t: '分区', v: 'PARTITION BY', c: e.over.partition.map(exprTree) }] : []), ...(e.over.order.length ? [{ t: '排序', v: 'ORDER BY', c: e.over.order.map((o): T => ({ t: o.desc ? '降序' : '升序', c: [exprTree(o.e)] })) }] : [])] }] : [])], at };
     case 'sub': return { t: '子查询', v: e.kind === 'scalar' ? '取一个值' : (e.not ? 'NOT ' : '') + e.kind.toUpperCase(), c: [...(e.x ? [exprTree(e.x)] : []), selTree(e.q)], at };
   }
 }
@@ -143,14 +143,15 @@ const selTree = (q: SelectStmt): T => (q.set ? { t: '集合运算', v: q.set.op,
     ...withTree(q),
     ...(q.hints.length ? [{ t: '提示', v: q.hints.map((x) => `${x.name}(${x.args.join(' ')})`).join(' ') }] : []),
     { t: '输出列', c: q.items.map((i) => (i.alias ? { t: '别名', v: i.alias, c: [exprTree(i.e)] } : exprTree(i.e))) },
-    { t: '来源', v: 'FROM', c: q.from.map((f): T => ({ t: JOIN[f.join], v: f.sub ? `内联视图 ${f.alias.startsWith('VW_') ? '' : f.alias}` : f.alias === f.name ? f.name : `${f.name} ${f.alias}`, at: [f.pos, f.end], c: [...(f.sub ? [selTree(f.sub)] : []), ...(f.on ? [{ t: '连接条件', v: 'ON', c: [exprTree(f.on)] }] : [])] })) },
+    { t: '来源', v: 'FROM', c: q.from.map((f): T => ({ t: JOIN[f.join], v: f.sub ? `内联视图 ${f.alias.startsWith('VW_') ? '' : f.alias}` : f.alias === f.name ? f.name : `${f.name} ${f.alias}`, at: [f.pos, f.end], c: [...(f.sub ? [selTree(f.sub)] : []), ...(f.on ? [{ t: '连接条件', v: 'ON', c: [exprTree(f.on)] }] : []), ...(f.using ? [{ t: '同名列', v: `USING (${f.using.map((c) => c.name).join(', ')})` }] : [])] })) },
     ...(q.where ? [{ t: '行过滤', v: 'WHERE', c: [exprTree(q.where)] }] : []),
+    ...(q.hier ? [{ t: '层次', v: q.hier.nocycle ? 'CONNECT BY NOCYCLE' : 'CONNECT BY', at: [q.hier.pos, q.hier.end] as [number, number], c: [...(q.hier.start ? [{ t: '根', v: 'START WITH', c: [exprTree(q.hier.start)] }] : []), { t: '上下级关系', c: [exprTree(q.hier.connect)] }, ...(q.hier.siblings.length ? [{ t: '同级排序', v: 'ORDER SIBLINGS BY', c: q.hier.siblings.map((o): T => ({ t: o.desc ? '降序' : '升序', c: [exprTree(o.e)] })) }] : [])] }] : []),
     ...(q.groupBy.length ? [{ t: '分组', v: 'GROUP BY', c: q.groupBy.map(exprTree) }] : []),
     ...(q.having ? [{ t: '组过滤', v: 'HAVING', c: [exprTree(q.having)] }] : []),
     ...tailTree(q),
   ],
 });
-const JOIN = { first: '主表', cross: '交叉连接', inner: '内连接', left: '左连接' };
+const JOIN = { first: '主表', cross: '交叉连接', inner: '内连接', left: '左连接', right: '右连接', full: '全连接' };
 function stmtTree(s: Stmt): T {
   const at: [number, number] = [s.pos, s.end];
   switch (s.k) {
@@ -159,7 +160,7 @@ function stmtTree(s: Stmt): T {
     case 'insert': return { t: '插入', v: s.table, at, c: [...(s.cols ? [{ t: '目标列', v: s.cols.map((c) => c.name).join(', ') }] : []), ...(s.q ? [selTree(s.q)] : []), ...s.rows.slice(0, 20).map((r, i): T => ({ t: `第 ${i + 1} 行`, c: r.map(exprTree) }))] };
     case 'delete': return { t: '删除', v: s.from.name, at, c: s.where ? [{ t: '行过滤', v: 'WHERE', c: [exprTree(s.where)] }] : [] };
     case 'update': return { t: '更新', v: s.from.name, at, c: [...s.sets.map((x): T => ({ t: '赋值', v: x.col, c: [exprTree(x.e)] })), ...(s.where ? [{ t: '行过滤', v: 'WHERE', c: [exprTree(s.where)] }] : [])] };
-    case 'createTable': return { t: '建表', v: s.name, at, c: s.cols.map((c): T => ({ t: '列', v: `${c.name} ${c.type}${c.type === 'VARCHAR2' ? `(${c.size})` : ''}${c.notNull ? ' NOT NULL' : ''}` })) };
+    case 'createTable': return { t: '建表', v: s.name, at, c: s.cols.map((c): T => ({ t: '列', v: `${c.name} ${typeText(c)}${c.notNull ? ' NOT NULL' : ''}` })) };
     case 'createIndex': return { t: s.unique ? '建唯一索引' : '建索引', v: s.name, at, c: [{ t: '表', v: s.table }, { t: '列', v: s.cols.map((c) => c.name).join(', ') }] };
     default: return { t: '命令', v: s.k, at };
   }

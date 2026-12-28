@@ -5,7 +5,7 @@ import { BufferPool, walkPlan } from '../src/engine';
 import { describe as say, Replay } from '../src/ui/replay';
 
 describe('引导实验', () => {
-  it('正好 10 个，编号不重复', () => expect(new Set(LABS.map((l) => l.id)).size).toBe(10));
+  it('正好 11 个，编号不重复', () => expect(new Set(LABS.map((l) => l.id)).size).toBe(11));
   it.each(LABS.map((l) => [l.title, l] as const))('%s：每一步都能按说明完成', (_, lab) => {
     const db = buildSamples();
     prepareLab(db, lab);
@@ -25,6 +25,9 @@ describe('回放', () => {
     'select c.city, count(*) from customers c join orders o on o.customer_id = c.customer_id group by c.city order by 2',
     'insert into emp(empno, ename, job, hiredate, sal, deptno) values (5000,\'甲\',\'DBA\',sysdate,1,10),(5001,\'乙\',\'DBA\',sysdate,1,20)',
     'select /*+ leading(d e) use_merge(e) */ * from dept d join emp e on e.deptno = d.deptno',
+    'select e.ename, d.dname from emp e full join dept d on d.deptno = e.deptno',
+    'select /*+ use_nl(d) */ e.ename, d.dname from emp e full join dept d on d.deptno = e.deptno where e.empno < 1040 or e.empno is null',
+    "select ename, level, sys_connect_by_path(ename, '/') p from emp start with mgr is null connect by prior empno = mgr and level < 3 order siblings by ename",
     'select city from customers union select loc from dept order by 1',
     'select /*+ use_nl(e) index(e) */ * from dept d join emp e on e.deptno = d.deptno',
   ])('终点状态与引擎一致，且可任意跳转：%s', (sql) => {

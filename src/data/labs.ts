@@ -15,6 +15,7 @@ export interface LabStep {
 export interface Lab { id: string; title: string; goal: string; setup?: string[]; steps: LabStep[] }
 
 const has = (r: RunResult, label: string, obj?: string) => !!r.plan && [...walkPlan(r.plan)].some((n) => n.label.startsWith(label) && (!obj || n.obj === obj));
+const has2 = (r: RunResult, name: string) => r.stmt.k === 'createIndex' && r.stmt.name === name;
 const on = (r: RunResult, re: RegExp) => re.test(r.sql.replace(/\s+/g, ' '));
 
 /** setup 里的 DROP 允许失败：对象不存在时忽略即可。 */
@@ -103,6 +104,15 @@ export const LABS: Lab[] = [
     ],
   },
   {
+    id: 'tree', title: '层次查询：顺着上下级展开', goal: '看懂 CONNECT BY 怎样一层层往下找，以及索引为什么在这里格外重要。', setup: ['drop index idx_lab_mgr'],
+    steps: [
+      { text: '从总裁开始，展开整个公司的汇报关系。盯住计划树右下角的启动次数。', sql: "SELECT LPAD(' ', 4 * (LEVEL - 1)) || ename 姓名, job, LEVEL\nFROM   emp\nSTART  WITH mgr IS NULL\nCONNECT BY PRIOR empno = mgr\nORDER  SIBLINGS BY empno", tab: 'op', check: (r) => has(r, 'CONNECT BY') && r.logical > 20000, after: '左边的全表扫描找根，只跑 1 次。右边的要为树上每个人各跑一次，找他的直接下级：600 人就是 600 遍全表扫描，两万多次逻辑读。' },
+      { text: '每次要找的都是“MGR 等于某人”的行。给它建索引。', sql: 'CREATE INDEX idx_lab_mgr ON emp (mgr)', check: (r) => r.stmt.k === 'createIndex' && has2(r, 'IDX_LAB_MGR'), after: '层次查询要建索引的是“下级”那一侧的列，也就是没有写 PRIOR 的那一侧。' },
+      { text: '原样再跑一遍。', sql: "SELECT LPAD(' ', 4 * (LEVEL - 1)) || ename 姓名, job, LEVEL\nFROM   emp\nSTART  WITH mgr IS NULL\nCONNECT BY PRIOR empno = mgr\nORDER  SIBLINGS BY empno", tab: 'tree', check: (r) => has(r, 'INDEX RANGE SCAN', 'IDX_LAB_MGR') && r.logical < 5000, after: '还是 600 次查找，但每次只从根走到叶子。绝大多数人没有下级，看一眼索引就知道，连回表都省了。' },
+      { text: '把 PRIOR 换到另一侧，方向就反了：从某个人往上，找到总裁为止。', sql: "SELECT LEVEL, ename, job, SYS_CONNECT_BY_PATH(ename, ' → ') 汇报线\nFROM   emp\nSTART  WITH empno = 1100\nCONNECT BY empno = PRIOR mgr", tab: 'op', check: (r) => has(r, 'CONNECT BY') && has(r, 'INDEX UNIQUE SCAN', 'PK_EMP') && r.rows.length === 3, after: '这次每一步都是主键查找，三步就到顶。记法：PRIOR 写在哪一列前面，就拿“刚找到的那一行”的哪一列去找下一行。' },
+    ],
+  },
+  {
     id: 'left', title: 'LEFT JOIN 与 ROWNUM 的陷阱', goal: '避开两个最常见的“结果不对”。',
     steps: [
       { text: '列出每个部门里月薪超过 5 万的人，没有的部门也要显示。条件写在 ON 里。', sql: 'SELECT d.dname, e.ename, e.sal\nFROM   dept d\nLEFT JOIN emp e ON e.deptno = d.deptno AND e.sal > 50000\nORDER BY d.deptno', check: (r) => has(r, 'HASH JOIN OUTER') || has(r, 'NESTED LOOPS OUTER') || has(r, 'HASH JOIN RIGHT OUTER'), after: '「战略规划部」没有员工，以 NULL 补齐出现在结果里。' },
@@ -121,6 +131,12 @@ export const EXAMPLES: { group: string; title: string; sql: string }[] = [
   { group: '连接与聚合', title: '四表连接：客户买过什么', sql: 'SELECT c.name, o.order_date, p.name 商品, i.qty\nFROM   customers c\nJOIN   orders o      ON o.customer_id = c.customer_id\nJOIN   order_items i ON i.order_id = o.order_id\nJOIN   products p    ON p.product_id = i.product_id\nWHERE  c.customer_id = 7\nORDER  BY o.order_date' },
   { group: '连接与聚合', title: '类目销售额排行', sql: 'SELECT p.category 类目, SUM(i.qty * i.price) 销售额\nFROM   order_items i\nJOIN   products p ON p.product_id = i.product_id\nGROUP  BY p.category\nORDER  BY 销售额 DESC' },
   { group: '连接与聚合', title: '从没下过单的客户', sql: 'SELECT c.customer_id, c.name\nFROM   customers c\nLEFT JOIN orders o ON o.customer_id = c.customer_id\nWHERE  o.order_id IS NULL' },
+  { group: '连接与聚合', title: '两边都不丢（FULL JOIN）', sql: '-- 没分配部门的人、没有人的部门，都要列出来\nSELECT e.ename, d.dname\nFROM   emp e\nFULL JOIN dept d ON d.deptno = e.deptno\nWHERE  e.empno IS NULL OR d.deptno IS NULL' },
+  { group: '连接与聚合', title: '旧式外连接 (+)', sql: '-- 老代码里常见：(+) 写在可以缺失的那一侧，等价于 LEFT JOIN\nSELECT d.dname, COUNT(e.empno) 人数\nFROM   dept d, emp e\nWHERE  e.deptno(+) = d.deptno\nGROUP  BY d.dname' },
+  { group: '连接与聚合', title: '拼成一行（LISTAGG）', sql: "SELECT d.dname 部门, LISTAGG(e.ename, '、') WITHIN GROUP (ORDER BY e.sal DESC) 高薪员工\nFROM   emp e\nJOIN   dept d ON d.deptno = e.deptno\nWHERE  e.sal > 40000\nGROUP  BY d.dname" },
+  { group: '层次与分页', title: '组织架构（CONNECT BY）', sql: "SELECT LPAD(' ', 4 * (LEVEL - 1)) || ename 姓名, job, LEVEL\nFROM   emp\nWHERE  LEVEL <= 2\nSTART  WITH mgr IS NULL\nCONNECT BY PRIOR empno = mgr\nORDER  SIBLINGS BY sal DESC" },
+  { group: '层次与分页', title: '补齐没有订单的日期', sql: "-- CONNECT BY LEVEL 能凭空造出连续的行\nSELECT c.d 日期, COUNT(o.order_id) 订单数\nFROM  (SELECT DATE '2024-12-20' + LEVEL - 1 d FROM dual CONNECT BY LEVEL <= 10) c\nLEFT JOIN orders o ON o.order_date = c.d\nGROUP  BY c.d\nORDER  BY c.d" },
+  { group: '层次与分页', title: '经典三层分页（ROWNUM）', sql: 'SELECT ename, sal, rn\nFROM  (SELECT t.*, ROWNUM rn\n       FROM  (SELECT ename, sal FROM emp ORDER BY sal DESC) t\n       WHERE  ROWNUM <= 20)\nWHERE  rn > 10' },
   { group: '子查询与窗口', title: '每个部门薪资前三', sql: 'SELECT deptno, ename, sal, 名次\nFROM  (SELECT deptno, ename, sal,\n              RANK() OVER (PARTITION BY deptno ORDER BY sal DESC) 名次\n       FROM   emp\n       WHERE  deptno IS NOT NULL)\nWHERE  名次 <= 3\nORDER  BY deptno, 名次' },
   { group: '子查询与窗口', title: '月度销售与累计（WITH）', sql: "WITH m AS (\n  SELECT TO_CHAR(order_date, 'YYYY-MM') 月份, SUM(amount) 销售额\n  FROM   orders\n  GROUP  BY TO_CHAR(order_date, 'YYYY-MM')\n)\nSELECT 月份, 销售额,\n       SUM(销售额) OVER (ORDER BY 月份) 累计,\n       销售额 - LAG(销售额) OVER (ORDER BY 月份) 环比增减\nFROM   m\nORDER  BY 月份" },
   { group: '子查询与窗口', title: '半连接：退过款的客户', sql: "SELECT c.name, c.city\nFROM   customers c\nWHERE  c.customer_id IN (SELECT o.customer_id\n                         FROM   orders o\n                         WHERE  o.status = '退款中')" },

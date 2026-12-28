@@ -115,7 +115,7 @@ export class PlanView {
       if (o) {
         const bad = done && n.op !== 'INSERT' ? misestimate(n.rows * Math.max(1, o.starts), o.rows) : 1;
         // STOPKEY 提前收工时，下层没跑完是正常的，不算估错
-        const cut = o.rows < n.rows * o.starts && [...walkPlan(this.res.plan)].some((x) => x.op === 'STOPKEY' && x !== n && [...walkPlan(x)].includes(n));
+        const cut = o.rows < n.rows * o.starts && [...walkPlan(this.res.plan)].some((x) => x.op === 'STOPKEY' && x.limit !== Infinity && x !== n && [...walkPlan(x)].includes(n));
         act.textContent = `实 ${short(o.rows)}${o.starts > 1 ? ` / ${short(o.starts)} 次` : ' 行'}`;
         act.classList.toggle('bad', bad >= 8 && !cut);
         g.querySelector('.io')!.innerHTML = o.logical ? `<tspan class="lr">读 ${short(o.logical)}</tspan>${o.physical ? `<tspan class="pr" dx="5">物理 ${short(o.physical)}</tspan>` : ''}` : '';

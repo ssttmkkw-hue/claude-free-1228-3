@@ -144,10 +144,11 @@ export function describe(e: Ev, res: RunResult, node?: PlanNode): string {
   const n = node ?? [...walkPlan(res.plan!)].find((x) => x.id === e.op);
   const who = n ? n.cn + (n.obj ? ` ${n.obj}` : '') : '';
   switch (e.t) {
-    case 'open': return n?.op === 'NL_JOIN' ? '嵌套循环启动，先向外层要第一行' : n?.op === 'HASH_JOIN' ? '哈希连接启动，先读构建侧，建哈希表' : n?.op === 'SET_HASH' ? `${n.cn}：先把右边的查询跑完，放进哈希表` : `启动「${who}」`;
+    case 'open': return n?.op === 'NL_JOIN' ? '嵌套循环启动，先向外层要第一行' : n?.op === 'HASH_JOIN' ? '哈希连接启动，先读构建侧，建哈希表' : n?.op === 'SET_HASH' ? `${n.cn}：先把右边的查询跑完，放进哈希表` : n?.op === 'CONNECT_BY' ? '层次展开启动，先找出所有的根' : `启动「${who}」`;
     case 'close': return `「${who}」已经没有更多行了`;
     case 'page': return `${e.write ? '修改' : '读'}${e.kind === 'index' ? '索引块' : '数据块'} ${e.obj} #${e.page}：${e.hit ? '在缓冲池里找到，只算一次逻辑读' : `缓冲池里没有，从磁盘读入第 ${e.frame + 1} 格（物理读）`}${e.evicted !== undefined ? `，淘汰了最久未用的 #${e.evicted}${e.flushed ? '（脏块，先写回磁盘）' : ''}` : ''}`;
-    case 'row': return n?.op === 'SELECT' ? `输出一行结果：${rowText(e.row, n)}` : `「${who}」向上交出一行：${rowText(e.row, n)}`;
+    case 'row': if (n?.op === 'CONNECT_BY') { const lv = Number(e.row[n.schema.findIndex((s) => s.key === 'LEVEL')]); return `${lv === 1 ? '输出一个根' : `输出第 ${lv} 层的一行`}：${rowText(e.row, n)}`; }
+      return n?.op === 'SELECT' ? `输出一行结果：${rowText(e.row, n)}` : `「${who}」向上交出一行：${rowText(e.row, n)}`;
     case 'skip': return n?.op === 'SET_HASH' ? `${n.setOp === 'MINUS' ? '右边也有，或者已经输出过' : '右边没有，或者已经输出过'}，丢弃：${rowText(e.row, n)}` : n?.op === 'STOPKEY' ? `跳过 OFFSET 之前的行：${rowText(e.row, n)}` : `不满足条件，丢弃：${rowText(e.row, n)}`;
     case 'build': return `按键值 ${showKey(e.key)} 计算哈希，放进第 ${e.bucket + 1} 号桶`;
     case 'probe': return `用键值 ${showKey(e.key)} 探测第 ${e.bucket + 1} 号桶：${e.found ? `找到 ${e.found} 个匹配` : '没有匹配'}`;

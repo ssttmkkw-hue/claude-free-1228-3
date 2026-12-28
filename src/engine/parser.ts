@@ -1,4 +1,4 @@
-import type { Expr, Hint, OrderItem, SelectItem, SelectStmt, Stmt, TableRef } from './ast';
+import type { Expr, Hier, Hint, OrderItem, SelectItem, SelectStmt, Stmt, TableRef } from './ast';
 import { AGGS, exprText, type FrameEdge, type SetOpName, type Window } from './ast';
 import { lex, RESERVED, type Token } from './lexer';
 import { SqlError, suggest, type Column, type ColType } from './types';
@@ -125,6 +125,7 @@ export class Parser {
       if (this.eat('INDEX')) return done({ k: 'dropIndex' as const, name: this.ident('索引名').text });
       this.fail(`DROP 后面应为 TABLE 或 INDEX，却遇到${this.show(this.t)}`, '', 'ORA-00950');
     }
+    if (this.eat('TRUNCATE')) { this.expect('TABLE'); return done({ k: 'truncate' as const, name: this.ident('表名').text }); }
     if (this.eat('ANALYZE')) {
       this.eat('TABLE');
       const table = this.t.type === 'ident' && !this.is('COMPUTE', 'FOR') ? this.ident('表名').text : undefined;
@@ -142,7 +143,7 @@ export class Parser {
       return done({ k: 'flush' as const });
     }
     if (this.is('COMMIT', 'ROLLBACK', 'SAVEPOINT', 'SET')) this.fail(`解剖台里每条语句执行完就自动提交，用不到 ${t.text}`, '想看事务、锁和隔离级别，请去「事务实验室」。', '');
-    const verbs = ['SELECT', 'WITH', 'INSERT', 'CREATE', 'DROP', 'DELETE', 'UPDATE', 'ANALYZE', 'EXPLAIN'];
+    const verbs = ['SELECT', 'WITH', 'INSERT', 'CREATE', 'DROP', 'DELETE', 'UPDATE', 'TRUNCATE', 'ANALYZE', 'EXPLAIN'];
     const s = t.type === 'ident' ? suggest(t.text, verbs) : undefined;
     this.fail(`不认识的语句开头${this.show(t)}`, s ? `你是不是想写 ${s}？` : `语句要以 ${verbs.join('、')} 之一开头。`, 'ORA-00900');
   }
@@ -233,20 +234,31 @@ export class Parser {
     else { this.expect('FROM'); from.push(this.tableRef('first')); }
     while (!bare) {
       if (this.eat(',')) { from.push(this.tableRef('cross')); continue; }
-      if (this.is('RIGHT', 'FULL')) this.fail(`暂不支持 ${this.t.text} JOIN`, '把两张表对调，改写成 LEFT JOIN 即可得到同样的结果。');
       if (this.eat('CROSS')) { this.expect('JOIN'); from.push(this.tableRef('cross')); continue; }
-      let join: 'inner' | 'left' | undefined;
+      let join: 'inner' | 'left' | 'right' | 'full' | undefined;
       if (this.eat('LEFT')) { this.eat('OUTER'); this.expect('JOIN', '左连接'); join = 'left'; }
+      else if (this.eat('RIGHT')) { this.eat('OUTER'); this.expect('JOIN', '右连接'); join = 'right'; }
+      else if (this.eat('FULL')) { this.eat('OUTER'); this.expect('JOIN', '全连接'); join = 'full'; }
       else if (this.eat('INNER')) { this.expect('JOIN', '内连接'); join = 'inner'; }
       else if (this.eat('JOIN')) join = 'inner';
       if (!join) break;
       const ref = this.tableRef(join);
-      if (!this.is('ON')) this.fail(`JOIN ${ref.name} 缺少 ON 条件`, '写成 JOIN 表 别名 ON 左表.列 = 右表.列；想要笛卡尔积请用 CROSS JOIN。', 'ORA-00905');
+      if (this.eat('USING')) {
+        this.expect('(', 'USING');
+        ref.using = [];
+        do { const c = this.ident('列名'); ref.using.push({ name: c.text, pos: c.pos, end: c.end }); } while (this.eat(','));
+        this.expect(')', 'USING');
+        from.push(ref);
+        continue;
+      }
+      if (!this.is('ON')) this.fail(`JOIN ${ref.name} 缺少 ON 条件`, '写成 JOIN 表 别名 ON 左表.列 = 右表.列，两边列名相同时也可以写 USING (列)；想要笛卡尔积请用 CROSS JOIN。', 'ORA-00905');
       this.i++;
       ref.on = this.expr();
       from.push(ref);
     }
     const where = this.eat('WHERE') ? this.expr() : undefined;
+    const hier = this.hier();
+    if (hier && this.is('WHERE')) this.fail('WHERE 要写在 START WITH 和 CONNECT BY 前面', '不过它是在整棵树展开之后才过滤的：被滤掉的节点，下级仍然会出现。');
     const groupBy: Expr[] = [];
     if (this.eat('GROUP')) {
       this.expect('BY');
@@ -254,7 +266,25 @@ export class Parser {
     }
     const having = this.eat('HAVING') ? this.expr() : undefined;
     if (having && this.is('GROUP')) this.fail('GROUP BY 要写在 HAVING 前面', '先分组，再用 HAVING 过滤分组。');
-    return { k: 'select', distinct, items, from, where, groupBy, having, orderBy: [], hints, pos, end: this.prev.end };
+    if (this.is('ORDER') && this.peek().text === 'SIBLINGS') {
+      if (!hier) this.fail('ORDER SIBLINGS BY 只能用在层次查询里', '普通查询用 ORDER BY。', 'ORA-30929');
+      this.i += 2;
+      hier.siblings = this.sortKeys();
+    }
+    return { k: 'select', distinct, items, from, where, hier, groupBy, having, orderBy: [], hints, pos, end: this.prev.end };
+  }
+  /** START WITH … CONNECT BY …，两者次序随意。 */
+  private hier(): Hier | undefined {
+    const pos = this.t.pos;
+    let start: Expr | undefined, connect: Expr | undefined, nocycle = false;
+    for (;;) {
+      if (!start && this.is('START') && this.peek().text === 'WITH') { this.i += 2; start = this.expr(); }
+      else if (!connect && this.is('CONNECT') && this.peek().text === 'BY') { this.i += 2; nocycle = this.eat('NOCYCLE'); connect = this.expr(); }
+      else break;
+    }
+    if (!start && !connect) return undefined;
+    if (!connect) this.fail('START WITH 之后还缺 CONNECT BY', '写法：START WITH 根的条件 CONNECT BY PRIOR 上级的列 = 下级的列。', 'ORA-01788');
+    return { start, connect, nocycle, siblings: [], pos, end: this.prev.end };
   }
   /** 查询的收尾部分：ORDER BY 与行数限制。 */
   private tail(): Pick<SelectStmt, 'orderBy' | 'limit' | 'offset'> {
@@ -278,6 +308,9 @@ export class Parser {
 
   private orderList(): OrderItem[] {
     this.expect('ORDER');
+    return this.sortKeys();
+  }
+  private sortKeys(): OrderItem[] {
     this.expect('BY');
     const out: OrderItem[] = [];
     do {
@@ -322,7 +355,9 @@ export class Parser {
     } else t = this.ident('表名');
     let alias = t.text;
     if (this.is('AS')) this.fail('表别名前不能写 AS', '在 Oracle 里直接写「表名 别名」即可。', 'ORA-00933');
-    if (this.t.type === 'ident' && !this.is('FETCH', 'NULLS')) {
+    const next = this.peek().text;
+    const clause = this.is('FETCH', 'NULLS') || (this.is('START') && next === 'WITH') || (this.is('CONNECT') && next === 'BY') || (this.is('USING') && next === '(');
+    if (this.t.type === 'ident' && !clause) {
       const near = this.t.raw[0] !== '"' && suggest(this.t.text, ['WHERE', 'GROUP', 'ORDER', 'HAVING', 'INNER', 'JOIN']);
       // 「FROM emp WHER sal > 1」：WHER 后面还跟着东西，多半是关键字拼错
       if (near && this.t.text.length > 3 && !['eof', 'kw', 'op'].includes(this.peek().type)) this.fail(`看不懂${this.show(this.t)}`, `你是不是想写 ${near}？`);
@@ -382,8 +417,7 @@ export class Parser {
       if (this.eat('UNIQUE')) { uniques.push(names()); continue; }
       const c = this.ident('列名');
       if (cols.some((x) => x.name === c.text)) this.fail(`列 ${c.raw} 重复定义`, '', 'ORA-00957', c);
-      const { type, size } = this.colType();
-      const col: Column = { name: c.text, type, size, notNull: false };
+      const col: Column = { name: c.text, ...this.colType(), notNull: false };
       for (;;) {
         if (this.eat('NOT')) { this.expect('NULL'); col.notNull = true; }
         else if (this.eat('NULL')) continue;
@@ -401,7 +435,7 @@ export class Parser {
     return { k: 'createTable' as const, name, cols, pk, uniques };
   }
 
-  private colType(): { type: ColType; size: number } {
+  private colType(): Pick<Column, 'type' | 'size' | 'prec' | 'scale'> {
     const t = this.ident('数据类型');
     const map: Record<string, [ColType, number]> = {
       NUMBER: ['NUMBER', 6], INT: ['NUMBER', 6], INTEGER: ['NUMBER', 6], DECIMAL: ['NUMBER', 6], FLOAT: ['NUMBER', 6],
@@ -413,13 +447,19 @@ export class Parser {
       this.fail(`不支持的数据类型 ${t.raw}`, s ? `你是不是想写 ${s}？` : '目前支持 NUMBER、VARCHAR2(n)、DATE。', 'ORA-00902', t);
     }
     let size = m[1];
+    let prec: number | undefined, scale: number | undefined = t.text === 'INT' || t.text === 'INTEGER' ? 0 : undefined;
     if (this.eat('(')) {
       const n = this.int('长度');
       if (m[0] === 'VARCHAR2') { size = n; if (!this.eat('CHAR')) this.eat('BYTE'); }
-      if (this.eat(',')) this.int('小数位');
+      else if (m[0] === 'NUMBER' && t.text !== 'FLOAT') {
+        if (n < 1 || n > 38) this.fail('NUMBER 的精度要在 1 到 38 之间', '', 'ORA-01727', this.prev);
+        prec = n;
+        scale = 0;
+      }
+      if (this.eat(',')) scale = this.int('小数位');
       this.expect(')');
     }
-    return { type: m[0], size };
+    return { type: m[0], size, prec, scale };
   }
 
   private createIndex(unique: boolean) {
@@ -483,7 +523,14 @@ export class Parser {
       const hi = this.add();
       return { k: 'between', e: l, lo, hi, not, pos: l.pos, end: hi.end };
     }
-    if (this.eat('LIKE')) { const pat = this.add(); return { k: 'like', e: l, pat, not, pos: l.pos, end: pat.end }; }
+    if (this.eat('LIKE')) {
+      const pat = this.add();
+      if (!this.eat('ESCAPE')) return { k: 'like', e: l, pat, not, pos: l.pos, end: pat.end };
+      const t = this.t;
+      if (t.type !== 'str' || [...t.text].length !== 1) this.fail('ESCAPE 后面要跟单个字符', "例如 LIKE '50\\%%' ESCAPE '\\'，表示以 50% 开头。", 'ORA-01425');
+      this.i++;
+      return { k: 'like', e: l, pat, not, esc: t.text, pos: l.pos, end: t.end };
+    }
     return l;
   }
   private add(): Expr {
@@ -512,6 +559,13 @@ export class Parser {
       return { k: 'un', op: '-', e, pos: p, end: e.end };
     }
     if (this.eat('+')) return this.unary();
+    // PRIOR 不是保留字，后面紧跟着列或括号时才当运算符看
+    if (this.is('PRIOR', 'CONNECT_BY_ROOT') && (this.peek().type === 'ident' || (this.is('PRIOR') && this.peek().text === '('))) {
+      const root = this.t.text === 'CONNECT_BY_ROOT';
+      this.i++;
+      const e = this.unary();
+      return root ? { k: 'fn', name: 'CONNECT_BY_ROOT', args: [e], pos: p, end: e.end } : { k: 'un', op: 'PRIOR', e, pos: p, end: e.end };
+    }
     return this.primary();
   }
 
@@ -555,21 +609,37 @@ export class Parser {
           if (!isDate(s.text)) this.fail(`“${s.text}”不是有效日期`, "日期要写成 DATE '2024-01-31' 的形式。", 'ORA-01861', s);
           return { k: 'lit', v: s.text, type: 'DATE', pos: t.pos, end: s.end };
         }
-        if (this.is('(')) return this.call(t);
+        if (this.is('(') && this.peek().text !== '+') return this.call(t);
       }
       if (this.eat('.')) {
         const c = this.ident('列名');
-        return { k: 'col', table: t.text, name: c.text, pos: t.pos, end: c.end };
+        return { k: 'col', table: t.text, name: c.text, plus: this.plus(), pos: t.pos, end: c.end };
       }
-      return { k: 'col', name: t.text, ...at };
+      return { k: 'col', name: t.text, plus: this.plus(), ...at };
     }
     if (t.type === 'eof') this.fail('语句不完整，后面还应该有一个表达式', '补上列名、数字或字符串。', 'ORA-00936');
     if (RESERVED.has(t.text)) this.fail(`此处应为表达式，却遇到 ${t.text}`, this.prev.text === ',' ? '前面多了一个逗号。' : '前面可能漏写了列名或值。', 'ORA-00936');
     this.fail(`此处应为表达式，却遇到${this.show(t)}`, '', 'ORA-00936');
   }
 
+  /** Oracle 旧式外连接记号：列名后面紧跟 (+)。 */
+  private plus(): true | undefined {
+    if (!this.is('(') || this.peek().text !== '+' || this.peek(2).text !== ')') return undefined;
+    this.i += 3;
+    return true;
+  }
+
   private call(t: Token): Expr {
-    const e = this.callBody(t);
+    let e = this.callBody(t);
+    if (this.is('WITHIN') && e.k === 'fn') {
+      if (e.name !== 'LISTAGG') this.fail(`${e.name} 后面不能跟 WITHIN GROUP`, '目前只有 LISTAGG 用得到它。', 'ORA-00923');
+      this.i++;
+      this.expect('GROUP', 'WITHIN');
+      this.expect('(', 'WITHIN GROUP');
+      e = { ...e, within: this.orderList() };
+      this.expect(')', 'WITHIN GROUP');
+      e.end = this.prev.end;
+    }
     if (!this.is('OVER') || e.k !== 'fn') return e;
     this.i++;
     this.expect('(', 'OVER');

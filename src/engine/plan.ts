@@ -1,9 +1,9 @@
-import type { Expr } from './ast';
+import type { Expr, OrderItem } from './ast';
 import type { Slot } from './expr';
 
 export type Op =
   | 'DUAL' | 'TABLE_FULL' | 'INDEX_SCAN' | 'TABLE_ROWID' | 'NL_JOIN' | 'HASH_JOIN' | 'MERGE_JOIN' | 'UNION_ALL' | 'SET_HASH' | 'FILTER' | 'SORT' | 'HASH_AGG' | 'SCALAR_AGG'
-  | 'VIEW' | 'WINDOW' | 'DISTINCT' | 'STOPKEY' | 'SELECT' | 'INSERT' | 'DELETE' | 'UPDATE' | 'DDL';
+  | 'VIEW' | 'CONNECT_BY' | 'WINDOW' | 'DISTINCT' | 'STOPKEY' | 'SELECT' | 'INSERT' | 'DELETE' | 'UPDATE' | 'DDL';
 
 export interface IndexScan {
   kind: 'unique' | 'range' | 'full' | 'inlist';
@@ -15,6 +15,22 @@ export interface IndexScan {
   covering: boolean;
 }
 export interface SortKey { e: Expr; desc: boolean; nullsFirst: boolean }
+
+/** 层次查询算子的细节。children[0] 找根，children[1] 每次给定一个上级，找它的直接下级。 */
+export interface HierInfo {
+  /** 每行保留的列；输出时后面依次接上 priors、LEVEL、ISLEAF、ISCYCLE、funcs */
+  base: Slot[];
+  priors: string[];
+  funcs: Expr[];
+  /** 只涉及上级和 LEVEL 的条件：不满足就不必往下找 */
+  gates: Expr[];
+  /** 没能用于定位的上下级条件 */
+  rest: Expr[];
+  siblings: OrderItem[];
+  nocycle: boolean;
+  /** 条件里用到了 PRIOR，需要检查环 */
+  check: boolean;
+}
 
 /** 执行计划节点。估算值由规划器填写，实际值由执行时的统计另外保存。 */
 export interface PlanNode {
@@ -43,8 +59,13 @@ export interface PlanNode {
   filters: Expr[];
   notes: string[];
   scan?: IndexScan;
-  /** 外连接时保留哪一侧：对应 children 下标 */
-  preserved?: 0 | 1;
+  /** 外连接时保留哪一侧：对应 children 下标；全连接两侧都保留 */
+  preserved?: 0 | 1 | 'both';
+  /** 连接时新加入的表在哪一侧（只有右连接和全连接需要记，提示靠它复现计划） */
+  joined?: 0 | 1;
+  /** 输出行时顺带编上 ROWNUM */
+  numbered?: boolean;
+  hier?: HierInfo;
   /** 半连接（IN / EXISTS）与反连接（NOT IN / NOT EXISTS）。na 表示要考虑 NULL 的 NOT IN */
   semi?: 'semi' | 'anti' | 'na';
   /** 集合运算 SET_HASH 的种类 */

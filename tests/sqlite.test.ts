@@ -4,7 +4,7 @@
  */
 import { createRequire } from 'node:module';
 import { describe, expect, it } from 'vitest';
-import { Database, planText, type PlanOptions, type Row } from '../src/engine';
+import { Database, planText, walkPlan, type PlanOptions, type Row } from '../src/engine';
 
 const { DatabaseSync } = createRequire(import.meta.url)('node:sqlite') as typeof import('node:sqlite');
 
@@ -82,12 +82,15 @@ function pred(r: R, al: string[], depth = 0): string {
 }
 function query(r: R): { sql: string; ordered: boolean } {
   const n = 1 + r.int(3), al = ['X', 'Y', 'Z'].slice(0, n);
-  let from = `${TABLE(r)} X`;
+  let from = `${TABLE(r)} X`, folded = '';
   for (let i = 1; i < n; i++) {
     const prev = al.slice(0, i), c = r.pick(['A', 'B', 'ID', 'S']);
-    let on = `${r.pick(prev)}.${c} = ${al[i]}.${c === 'S' ? 'S' : r.pick(['A', 'B', 'ID'])}`;
+    const join = r.pick(['JOIN', 'JOIN', 'LEFT JOIN', 'LEFT JOIN', 'RIGHT JOIN', 'FULL JOIN']);
+    // USING 只在第一次连接时用：之后 SQLite 和 Oracle 对重复合并列的规则不同
+    if (i === 1 && r.p(0.15)) { from += ` ${join} ${TABLE(r)} ${al[i]} USING (${(folded = r.pick(['A', 'S']))})`; continue; }
+    let on = r.p(0.1) ? pred(r, al.slice(0, i + 1), 1) : `${r.pick(prev)}.${c} = ${al[i]}.${c === 'S' ? 'S' : r.pick(['A', 'B', 'ID'])}`;
     if (r.p(0.3)) on += ` AND ${pred(r, al.slice(0, i + 1), 1)}`;
-    from += ` ${r.pick(['JOIN', 'LEFT JOIN'])} ${TABLE(r)} ${al[i]} ON ${on}`;
+    from += ` ${join} ${TABLE(r)} ${al[i]} ON ${on}`;
   }
   const conds = [...(r.p(0.6) ? [pred(r, al)] : []), ...(r.p(0.3) ? [pred(r, al)] : []), ...(r.p(0.4) ? [subPred(r, al)] : []), ...(r.p(0.08) ? [`(${pred(r, al)} OR ${subPred(r, al)})`] : [])];
   const where = conds.length ? ' WHERE ' + conds.join(' AND ') : '';
@@ -98,7 +101,7 @@ function query(r: R): { sql: string; ordered: boolean } {
     const having = r.p(0.3) ? ` HAVING COUNT(*) > ${r.int(4)}` : '';
     return { sql: `SELECT ${[...gs, 'COUNT(*)', `COUNT(${a})`, `SUM(${a})`, `MIN(${c()})`, `MAX(${a})`, `COUNT(DISTINCT ${a})`].join(', ')} FROM ${from}${where}${gs.length ? ` GROUP BY ${gs.join(', ')}` : ''}${having}`, ordered: false };
   }
-  const cols = [c(), c(), `${r.pick(al)}.A + ${r.pick(al)}.B`, ...(r.p(0.25) ? [windowExpr(r, al)] : []), ...(r.p(0.15) ? [`(SELECT MAX(W.B) FROM T1 W WHERE W.A = ${r.pick(al)}.A)`] : [])];
+  const cols = [folded && n === 2 ? folded : c(), c(), `${r.pick(al)}.A + ${r.pick(al)}.B`, ...(r.p(0.25) ? [windowExpr(r, al)] : []), ...(r.p(0.15) ? [`(SELECT MAX(W.B) FROM T1 W WHERE W.A = ${r.pick(al)}.A)`] : [])];
   const distinct = r.p(0.2) ? 'DISTINCT ' : '';
   if (r.p(0.4)) {
     // 按全部输出列排序，保证截断后的结果唯一确定
@@ -131,7 +134,7 @@ const norm = (rows: Row[], ordered: boolean) => { const s = rows.map((x) => JSON
 describe('与 SQLite 随机对照', () => {
   const ROUNDS = Number(process.env.FUZZ ?? 25);
   it(`${ROUNDS} 组随机库 × 40 条查询 × 多种计划`, () => {
-    const shapes = new Set<string>();
+    const shapes = new Set<string>(), labels = new Set<string>();
     for (let seed = 1; seed <= ROUNDS; seed++) {
       const r = rng(seed * 7919);
       const { mine, lite } = setup(r);
@@ -144,6 +147,7 @@ describe('与 SQLite 随机对照', () => {
         const modes: PlanOptions[] = [{}, { noIndex: true }, { join: 'nl' }, { join: 'hash' }, { join: 'merge' }];
         for (const m of modes) {
           const res = mine.run(sql, m);
+          for (const n of walkPlan(res.plan!)) labels.add(n.label);
           shapes.add(planText(res.plan!).replace(/\w_I\d/g, 'I'));
           expect(norm(res.rows, ordered), `种子 ${seed}：${sql}\n计划：${planText(res.plan!)} ${JSON.stringify(m)}`).toEqual(want);
         }
@@ -156,5 +160,45 @@ describe('与 SQLite 随机对照', () => {
       }
     }
     expect(shapes.size).toBeGreaterThan(50);
+    // 确认右连接、全连接的每种执行方式都真的跑到过，而不是全被改写掉了
+    for (const l of ['NESTED LOOPS FULL OUTER', 'NESTED LOOPS RIGHT OUTER', 'HASH JOIN FULL OUTER', 'HASH JOIN RIGHT OUTER', 'HASH JOIN OUTER']) expect(labels).toContain(l);
+  }, 600_000);
+
+  it('旧式外连接 (+) 与 LEFT JOIN 结果相同', () => {
+    for (let seed = 1; seed <= ROUNDS; seed++) {
+      const r = rng(seed * 104729), { mine, lite } = setup(r);
+      for (let i = 0; i < 12; i++) {
+        const a = r.pick(['A', 'B', 'ID']), b = r.pick(['A', 'B', 'ID']), k = r.int(6), extra = r.p(0.5), third = r.p(0.5), w = r.p(0.5) ? pred(r, ['X', 'Y']) : '1 = 1';
+        const cols = `X.ID, X.${a}, Y.ID, Y.S${third ? ', Z.ID' : ''}`;
+        const old = `SELECT ${cols} FROM T1 X, T2 Y${third ? ', T3 Z' : ''} WHERE X.${a} = Y.${b}(+)${extra ? ` AND Y.A(+) > ${k}` : ''}${third ? ' AND Y.B = Z.B(+)' : ''} AND (${w})`;
+        const ansi = `SELECT ${cols} FROM T1 X LEFT JOIN T2 Y ON X.${a} = Y.${b}${extra ? ` AND Y.A > ${k}` : ''}${third ? ' LEFT JOIN T3 Z ON Y.B = Z.B' : ''} WHERE ${w}`;
+        const st = lite.prepare(ansi);
+        st.setReturnArrays(true);
+        const want = norm(st.all() as unknown as Row[], false);
+        for (const m of [{}, { noIndex: true, join: 'hash' as const }, { join: 'nl' as const }]) expect(norm(mine.run(old, m).rows, false), `种子 ${seed}：${old}`).toEqual(want);
+      }
+    }
+  }, 600_000);
+
+  it('CONNECT BY 与递归 WITH 结果相同', () => {
+    for (let seed = 1; seed <= ROUNDS; seed++) {
+      const r = rng(seed * 15485863), mine = new Database(8), lite = new DatabaseSync(':memory:');
+      const ddl = 'CREATE TABLE N (ID NUMBER NOT NULL, P NUMBER, V NUMBER)';
+      mine.run(ddl); lite.exec(ddl);
+      const n = r.pick([1, 8, 40]);
+      for (let i = 1; i <= n; i++) { const v = `(${i}, ${r.p(0.15) || i === 1 ? 'NULL' : 1 + r.int(i - 1)}, ${r.int(5)})`; mine.run(`INSERT INTO N VALUES ${v}`); lite.exec(`INSERT INTO N VALUES ${v}`); }
+      if (r.p(0.6)) mine.run(`CREATE INDEX N_P ON N (${r.pick(['P', 'P, ID', 'P, V, ID'])}) FANOUT 4`);
+      if (r.p(0.4)) mine.run('CREATE UNIQUE INDEX N_ID ON N (ID) FANOUT 4');
+      for (let i = 0; i < 8; i++) {
+        const start = r.pick(['P IS NULL', 'ID = 1', `V = ${r.int(5)}`, `ID > ${r.int(n)}`]), upward = r.p(0.3), deep = r.p(0.4) ? 1 + r.int(4) : 0, cv = r.p(0.3) ? r.int(5) : -1, keep = r.p(0.4) ? r.int(5) : -1;
+        const link = upward ? 'PRIOR P = ID' : r.pick(['PRIOR ID = P', 'P = PRIOR ID']);
+        const sql = `SELECT ID, LEVEL, PRIOR ID, SYS_CONNECT_BY_PATH(ID, '/'), CONNECT_BY_ROOT V, V + LEVEL FROM N${keep >= 0 ? ` WHERE V <> ${keep}` : ''} START WITH ${start} CONNECT BY ${link}${deep ? ` AND LEVEL <= ${deep}` : ''}${cv >= 0 ? ` AND V <> ${cv}` : ''}`;
+        const rec = `WITH RECURSIVE T(ID, P, V, L, U, PATH, R) AS (SELECT ID, P, V, 1, NULL, '/' || ID, V FROM N WHERE ${start} UNION ALL SELECT N.ID, N.P, N.V, L + 1, T.ID, PATH || '/' || N.ID, R FROM T JOIN N ON ${upward ? 'T.P = N.ID' : 'T.ID = N.P'} WHERE 1 = 1${deep ? ` AND L + 1 <= ${deep}` : ''}${cv >= 0 ? ` AND N.V <> ${cv}` : ''}) SELECT ID, L, U, PATH, R, V + L FROM T${keep >= 0 ? ` WHERE V <> ${keep}` : ''}`;
+        const st = lite.prepare(rec);
+        st.setReturnArrays(true);
+        const want = norm(st.all() as unknown as Row[], false);
+        for (const m of [{}, { noIndex: true }]) expect(norm(mine.run(sql, m).rows, false), `种子 ${seed}：${sql}`).toEqual(want);
+      }
+    }
   }, 600_000);
 });

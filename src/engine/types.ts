@@ -8,9 +8,16 @@ export interface Column {
   name: string;
   type: ColType;
   size: number;
+  /** NUMBER(p, s) 声明的精度和小数位；没有声明就不限制 */
+  prec?: number;
+  scale?: number;
   notNull: boolean;
   comment?: string;
 }
+
+/** 列类型的完整写法，例如 VARCHAR2(20)、NUMBER(8,2)。 */
+export const typeText = (c: Pick<Column, 'type' | 'size' | 'prec' | 'scale'>): string =>
+  c.type === 'VARCHAR2' ? `VARCHAR2(${c.size})` : c.type === 'NUMBER' && c.scale !== undefined ? `NUMBER(${c.prec ?? '*'}${c.scale || c.prec === undefined ? `,${c.scale}` : ''})` : c.type;
 
 /** 带源码位置的 SQL 错误；界面据此在编辑器里画波浪线。 */
 export class SqlError extends Error {

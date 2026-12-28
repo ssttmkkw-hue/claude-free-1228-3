@@ -281,6 +281,18 @@ export class Database {
         res.message = `表 ${t.name} 已删除`;
         break;
       }
+      case 'truncate': {
+        const t = this.table(stmt.name, stmt.end - stmt.name.length);
+        const n = t.rowCount;
+        this.pool.discard(t.pages.map((p) => p.id));
+        for (const p of t.pages) this.heap.delete(p.id);
+        t.pages = [];
+        t.rowCount = 0;
+        for (const ix of this.indexes.values()) if (ix.table === t.name) { this.pool.discard(ix.tree.nodes.keys()); ix.tree = BPlusTree.build([], ix.tree.maxKeys, this.alloc); }
+        this.analyze(t.name);
+        res.message = `表 ${t.name} 已清空，去掉 ${n} 行。TRUNCATE 直接归还数据块，不逐行处理，所以比 DELETE 快得多，但也不能回滚`;
+        break;
+      }
       case 'dropIndex': {
         const ix = this.indexes.get(stmt.name);
         if (!ix) throw new SqlError(`索引 ${stmt.name} 不存在`, stmt.pos, stmt.end, `现有的索引：${[...this.indexes.keys()].join('、')}`, 'ORA-01418');

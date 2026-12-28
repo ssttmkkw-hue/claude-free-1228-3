@@ -69,6 +69,18 @@ ok((await page.locator('table.res tbody tr').count()) === 2, '刷新后数据仍
 await run('SELECT deptno FROM dept MINUS SELECT deptno FROM emp');
 await end();
 ok((await text('table.res tbody')).trim() === '80' && /MINUS HASH/.test(await text('.planview')), '集合运算：画出计划并得到差集');
+await run('SELECT e.ename, d.dname FROM emp e FULL JOIN dept d ON d.deptno = e.deptno WHERE e.empno IS NULL OR d.deptno IS NULL');
+await end();
+ok(/HASH JOIN FULL OUTER/.test(await text('.planview')) && /战略规划部/.test(await text('table.res')), '全连接：两侧没匹配的行都在');
+await shot('18-全连接');
+await run("SELECT LPAD(' ', 4 * (LEVEL - 1)) || ename 姓名, LEVEL FROM emp START WITH mgr IS NULL CONNECT BY PRIOR empno = mgr AND LEVEL <= 2 ORDER SIBLINGS BY sal DESC");
+await end();
+ok((await page.locator('table.res tbody tr').count()) === 7 && /CONNECT BY/.test(await text('.planview')), '层次查询：画出计划并展开两层');
+ok((await page.locator('table.res tbody td').nth(2).evaluate((e) => getComputedStyle(e).whiteSpace)).startsWith('pre'), '结果里的缩进空格不会被浏览器吃掉');
+await tab('语法树');
+ok(/START WITH/.test(await text('.ast')), '层次查询的语法树');
+await shot('19-层次查询');
+await run('SELECT deptno FROM dept MINUS SELECT deptno FROM emp');
 await tab('语法树');
 ok(/集合运算/.test(await text('.ast')), '集合运算的语法树');
 await tab('算子');
