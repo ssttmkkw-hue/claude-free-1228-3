@@ -36,7 +36,14 @@ async function boot() {
   try { db = dump ? Database.restore(dump, pool) : buildSamples(pool); } catch { db = buildSamples(pool); toast('本地数据读取失败，已恢复示例数据', true); }
 
   let saving = 0;
-  const persist = () => { clearTimeout(saving); saving = window.setTimeout(() => saveDump(db.dump()).catch(() => toast('浏览器不允许保存数据，刷新后改动会丢失', true)), 250); };
+  /** 闯关时换上的临时数据库；mine 是用户自己的，离开关卡后换回来 */
+  let mine: Database | null = null;
+  const persist = () => {
+    if (mine) return;
+    const d = db; // 记住此刻的库：等定时器触发时，db 可能已经换成闯关沙盒
+    clearTimeout(saving);
+    saving = window.setTimeout(() => saveDump(d.dump()).catch(() => toast('浏览器不允许保存数据，刷新后改动会丢失', true)), 250);
+  };
 
   // ---------- 骨架 ----------
   let res: RunResult | undefined;
@@ -61,7 +68,7 @@ async function boot() {
   const views: Record<ViewId, HTMLElement> = { lab: bench, compare: cmpView, btree: treeView, tx: txView, dict: dictView };
 
   const nav = h('nav', { 'aria-label': '主导航' }, VIEWS.map(([id, l]) => h('button', { 'data-view': id, onclick: () => setView(id) }, l)));
-  const poolSel = h('select', { title: '缓冲池能放多少个数据块', 'aria-label': '缓冲池大小', onchange: () => { pool = Number(poolSel.value); setPref('pool', pool); db.setPoolSize(pool); toast(`缓冲池改为 ${pool} 格，已清空`); } }, [8, 16, 32, 48, 96, 192, 384].map((n) => h('option', { value: n }, `缓冲池 ${n} 格`))) as HTMLSelectElement;
+  const poolSel = h('select', { title: '缓冲池能放多少个数据块', 'aria-label': '缓冲池大小', onchange: () => { pool = Number(poolSel.value); setPref('pool', pool); db.setPoolSize(pool); mine?.setPoolSize(pool); toast(`缓冲池改为 ${pool} 格，已清空`); } }, [8, 16, 32, 48, 96, 192, 384].map((n) => h('option', { value: n }, `缓冲池 ${n} 格`))) as HTMLSelectElement;
   poolSel.value = String(pool);
   const labBtn = h('button', { onclick: () => { setView('lab'); labs.toggle(); } }, '引导实验');
   document.querySelector('#app')!.append(
@@ -78,6 +85,11 @@ async function boot() {
     db: () => db,
     load: (s, go) => { setView('lab'); ed.set(s); if (go) run('all'); },
     compare: (a, b) => { setView('compare'); compare!.set(a, b); },
+    sandbox: (on) => {
+      mine ??= db;
+      if (on) db = buildSamples(pool); else { db = mine; mine = null; }
+      document.body.classList.toggle('sandbox', on);
+    },
     tab: (t) => setTab(t as TabId),
     changed: persist,
     layout: () => { bench.classList.toggle('with-labs', !labsEl.hidden); labBtn.classList.toggle('on', !labsEl.hidden); },
@@ -102,6 +114,7 @@ async function boot() {
     run: (s) => { setView('lab'); ed.set(s); run('all'); },
     exec: (s) => { try { toast(db.run(s).message); persist(); renderDict(); } catch (e) { toast((e as Error).message, true); } },
     reset: async () => {
+      if (mine) return toast('闯关沙盒里不能重置，请先离开关卡', true);
       if (!confirm('重置会删除你建的表、索引和全部改动，恢复成最初的示例数据。确定吗？')) return;
       await clearDump().catch(() => {});
       db = buildSamples(pool);

@@ -102,6 +102,16 @@ ok(await page.locator('.after').isVisible(), '实验步骤自动判定通过');
 await end();
 await shot('11-实验');
 
+await page.getByRole('button', { name: '← 全部实验' }).click();
+await page.getByRole('button', { name: /三张订单/ }).click();
+await page.getByRole('button', { name: '运行', exact: true }).click();
+ok(/预算是 15/.test(await text('.after')), '闯关：原 SQL 超出预算');
+await run('SELECT * FROM orders WHERE order_id IN (100, 2000, 2999)');
+ok(/过关/.test(await text('.after')), '闯关：改写后过关');
+await end();
+await shot('15-闯关');
+await page.getByRole('button', { name: '← 离开关卡' }).click();
+
 await page.getByRole('button', { name: '切换深浅色' }).click();
 await shot('12-换主题');
 await page.setViewportSize({ width: 390, height: 844 });

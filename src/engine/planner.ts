@@ -610,7 +610,7 @@ export class Planner {
     const kindCn = { unique: '唯一扫描', range: '范围扫描', full: '全扫描', inlist: 'IN 列表扫描' }[scan.kind];
     const scanNode = this.node({
       op: 'INDEX_SCAN', label: { unique: 'INDEX UNIQUE SCAN', range: 'INDEX RANGE SCAN', full: 'INDEX FULL SCAN', inlist: 'INLIST ITERATOR' }[scan.kind] + (desc ? ' DESCENDING' : ''),
-      cn: '索引' + kindCn + (desc ? '（反向）' : ''), obj: ix.name, alias: r.alias, rows: fetched, cost: costIdx, self: costIdx, startup: Math.min(costIdx, is.height),
+      cn: '索引' + (scan.kind === 'inlist' ? ' ' : '') + kindCn + (desc ? '（反向）' : ''), obj: ix.name, alias: r.alias, rows: fetched, cost: costIdx, self: costIdx, startup: Math.min(costIdx, is.height),
       schema: this.scanSchema(r, sch), access: leading, filters: idxFilters, scan, order, consts: constCols,
       notes: [`树高 ${is.height}，叶子 ${is.leafBlocks} 块`, ...(scan.covering ? ['覆盖索引：需要的列都在索引里，不必回表'] : [])],
     });

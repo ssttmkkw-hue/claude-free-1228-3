@@ -247,3 +247,9 @@ details { margin-top: 16px; color: var(--ink-2); font-size: 13px; } summary { cu
 .waitgraph { background: var(--hot-soft); padding: 8px 12px; border-radius: 5px; margin-top: 12px; font-weight: 600; }
 @media (max-width: 1100px) { .txcols { grid-template-columns: minmax(0, 1fr); } .block { position: static; } }
 @media (max-width: 640px) { .txgrid { grid-template-columns: 1fr 34px 1fr; } .txinputs { gap: 12px; } .txhead { padding: 6px; } .txe { padding: 6px; } }
+
+/* 闯关 */
+.sec { margin-top: 24px; } .budget { display: flex; gap: 16px; margin: 14px 0; font-size: 12px; color: var(--ink-2); } .budget b { display: block; font: 600 24px/1.2 var(--serif); color: var(--ink); }
+.after.fail { background: var(--hot-soft); } .hints { padding-left: 20px; margin: 12px 0 0; font-size: 13px; } .hints li { margin-bottom: 5px; }
+.labs > pre { background: var(--raise); padding: 9px 10px; border-radius: 5px; white-space: pre-wrap; }
+.sandbox .left { box-shadow: inset 0 3px 0 var(--hot); }
