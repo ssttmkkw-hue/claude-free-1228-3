@@ -1,7 +1,7 @@
 import './style.css';
 import { EXAMPLES } from '../data/labs';
 import { buildSamples } from '../data/samples';
-import { Database, DEFAULT_POOL, parse, SqlError, walkPlan, type PlanNode, type RunResult, type Stmt } from '../engine';
+import { Database, DEFAULT_POOL, parse, SqlError, walkPlan, type Plannable, type PlanNode, type RunResult, type Stmt } from '../engine';
 import { CompareView } from './compare';
 import { dictionaryView } from './dictionary';
 import { clip, fill, h, toast } from './dom';
@@ -160,7 +160,10 @@ async function boot() {
         stmts = [stmts.find((s) => c <= s.end + 1) ?? stmts[stmts.length - 1]];
       }
       for (const s of stmts) {
-        const st: Stmt = mode === 'explain' && s.k === 'select' ? { k: 'explain', q: s, pos: s.pos, end: s.end } : s;
+        // 「只看计划」绝不能动数据：没有计划可看的语句直接拒绝，而不是悄悄执行掉
+        const can = ['select', 'insert', 'update', 'delete', 'merge'].includes(s.k);
+        if (mode === 'explain' && !can && s.k !== 'explain') throw new SqlError('这条语句没有执行计划', s.pos, s.end, '「只看计划」适用于 SELECT、INSERT、UPDATE、DELETE 和 MERGE。它没有被执行。').locate(src);
+        const st: Stmt = mode === 'explain' && can ? { k: 'explain', q: s as Plannable, pos: s.pos, end: s.end } : s;
         const r = db.runStmt(src, st);
         list.push(r);
         labs.notify(r);

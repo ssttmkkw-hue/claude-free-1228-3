@@ -33,6 +33,8 @@ export interface Table {
   columns: Column[];
   pages: HeapPage[];
   rowCount: number;
+  /** CHECK 约束。表达式已绑定，列不带表别名 */
+  checks?: { name: string; e: Expr }[];
   stats?: TableStats;
   /** 上次收集统计信息之后被改动的行数 */
   modified: number;
@@ -86,9 +88,17 @@ export function gatherTable(t: Table, histogram = false): TableStats {
   return { rows: t.rowCount, blocks: t.pages.length, avgRow: t.rowCount ? Math.round(bytes / t.rowCount) : 0, cols, histogram };
 }
 
+const bareSchema = (t: Table) => t.columns.map((c) => ({ key: c.name, name: c.name, type: c.type }));
+/** CHECK 约束的编译结果。函数存不进 IndexedDB，所以单独缓存，不放在表对象上。 */
+const checkFns = new WeakMap<Table, Fn[]>();
+export function checksOf(t: Table): Fn[] {
+  let f = checkFns.get(t);
+  if (!f) checkFns.set(t, (f = (t.checks ?? []).map((c) => compile(c.e, bareSchema(t)))));
+  return f;
+}
 /** 把函数索引的表达式编译成取值函数。 */
 export function compileIndex(ix: Index, t: Table) {
-  const schema = t.columns.map((c) => ({ key: c.name, name: c.name, type: c.type }));
+  const schema = bareSchema(t);
   ix.fns = ix.exprs?.map((e) => e && compile(e, schema));
 }
 /** 去掉表别名后的规范文本，用来判断查询里的表达式是不是索引里的那个。 */

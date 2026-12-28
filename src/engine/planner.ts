@@ -1,14 +1,15 @@
-import { conjuncts, exprText, isAgg, isWindow, kids, mapExpr, tablesOf, walk, type Expr, type Hier, type Hint, type SelectStmt, type TableRef } from './ast';
+import { conjuncts, exprText, isAgg, isWindow, kids, mapExpr, tablesOf, walk, type Expr, type Hier, type Hint, type SelectStmt, type SetItem, type Stmt, type TableRef } from './ast';
 import { bareText, type ColStats, type Index, type Table } from './catalog';
-import { bind, compile, constValue, HIER_COLS, HIER_FUNCS, isConst, likePrefix, PRIOR, type BindEnv, type Scope, type Slot } from './expr';
-import { COST, walkPlan, type Candidate, type IndexScan, type OptTrace, type PlanNode, type SortKey } from './plan';
+import { bind, compile, constValue, GROUPING_FUNCS, HIER_COLS, HIER_FUNCS, isConst, likePrefix, PRIOR, type BindEnv, type Scope, type Slot } from './expr';
+import { COST, orDefault, walkPlan, type Candidate, type IndexScan, type OptTrace, type PlanNode, type SortKey } from './plan';
 import { cmpValue, SqlError, type Value } from './types';
 
 export interface CatalogView { tables: Map<string, Table>; indexes: Map<string, Index>; poolSize: number; /** 没有统计信息的表，规划前先补一次 */ ensureStats(t: Table): void }
 /** 全局开关，供「计划对比」强制换一种走法。 */
 export interface PlanOptions { noIndex?: boolean; join?: 'nl' | 'hash' | 'merge' }
 
-type Cte = { q: SelectStmt; cols?: string[]; ctes: Map<string, Cte> };
+/** pump：正在规划递归分支，此时这个名字代表“上一轮的结果” */
+type Cte = { q: SelectStmt; cols?: string[]; ctes: Map<string, Cte>; pump?: { id: number; cols: Expr[]; rows: number } };
 /** 嵌套规划时从外层带进来的东西 */
 interface Outer { ctes: Map<string, Cte>; outer?: BindEnv['outer']; ids: { n: number } }
 type SubExpr = Expr & { k: 'sub' };
@@ -81,6 +82,18 @@ function rejectsNull(p: Expr, alias: string, name?: string): boolean {
   }
 }
 
+/** 查询里有几处 FROM 引用了 name。同名的内层 WITH 会把它遮住。 */
+function fromRefs(q: SelectStmt, name: string): number {
+  if (q.ctes?.some((c) => c.name === name)) return 0;
+  let n = 0;
+  const ex = (...es: (Expr | undefined)[]) => { for (const e of es) if (e) walk(e, (x) => { if (x.k === 'sub') n += fromRefs(x.q, name); }); };
+  for (const c of q.ctes ?? []) n += fromRefs(c.q, name);
+  if (q.set) return n + fromRefs(q.set.l, name) + fromRefs(q.set.r, name);
+  for (const f of q.from) { if (f.sub) n += fromRefs(f.sub, name); else if (f.name === name) n++; ex(f.on); }
+  ex(...q.items.map((i) => i.e), q.where, q.hier?.start, q.hier?.connect, ...q.groupBy, q.having, ...q.orderBy.map((o) => o.e));
+  return n;
+}
+
 export class Planner {
   private nid = 0;
   private rels: Rel[] = [];
@@ -146,7 +159,10 @@ export class Planner {
     for (const w of wherePreds) walk(w, (x) => {
       if (isAgg(x)) throw new SqlError(`WHERE 里不能使用聚合函数 ${exprText(x)}`, x.pos, x.end, 'WHERE 在分组之前执行；对分组结果的过滤要写在 HAVING 里。', 'ORA-00934');
     });
-    const groups = q.groupBy.map((g) => bind(g, scope, env));
+    const keys = q.groupBy.map((g) => bind(g, scope, env));
+    // 同一个键可能在 ROLLUP、CUBE 里出现多次，只留一份
+    const groups = q.gsets ? keys.filter((g, i) => keys.findIndex((k) => exprText(k) === exprText(g)) === i) : keys;
+    const gsets = q.gsets && { kind: q.gsets.kind, sets: q.gsets.sets.map((s) => [...new Set(s.map((i) => groups.findIndex((g) => exprText(g) === exprText(keys[i]))))]) };
     for (const g of groups) walk(g, (x) => { if (isAgg(x)) throw new SqlError('GROUP BY 里不能使用聚合函数', x.pos, x.end, '', 'ORA-00934'); });
     const having = cond(q.having, 'HAVING');
     const sort: SortKey[] = q.orderBy.map((o) => {
@@ -177,7 +193,14 @@ export class Planner {
         windows.set(exprText(x), x);
         for (const k of kids(x)) walk(k, (y) => { if (isWindow(y)) throw new SqlError('窗口函数不能嵌套', y.pos, y.end, '先在子查询里算好内层，再在外面用。', 'ORA-30483'); });
       });
-    const grouped = groups.length > 0 || aggs.size > 0;
+    const grouping = new Map<string, Expr>();
+    for (const e of [...items.map((i) => i.e), ...having, ...sort.map((s) => s.e)]) walk(e, (x) => {
+      if (x.k !== 'fn' || !GROUPING_FUNCS.has(x.name)) return;
+      const bad = x.args.find((a) => !groups.some((g) => exprText(g) === exprText(a)));
+      if (bad) throw new SqlError(`${x.name} 的参数 ${exprText(bad)} 不在 GROUP BY 里`, bad.pos, bad.end, '只能写 GROUP BY 里出现过的列或表达式。', 'ORA-00979');
+      grouping.set(exprText(x), x);
+    });
+    const grouped = groups.length > 0 || aggs.size > 0 || !!gsets;
     if (having.length && !grouped) throw new SqlError('HAVING 需要配合 GROUP BY 或聚合函数', q.having!.pos, q.having!.end, '普通条件请写在 WHERE 里。', 'ORA-00979');
 
     // 3. 只有不分组时，索引顺序才能一路保持到 ORDER BY
@@ -193,13 +216,13 @@ export class Planner {
       if (rownum !== undefined) n = this.stopkey(n, rownum, 0, 'COUNT STOPKEY', 'ROWNUM 截断', numbered);
       else if (numbered) n = this.stopkey(n, Infinity, 0, 'COUNT', '逐行编号', true);
       if (grouped) {
-        n = this.aggregate(n, groups, [...aggs.values()]);
+        n = this.aggregate(n, groups, [...aggs.values()], gsets, [...grouping.values()]);
         if (having.length) n = this.filter(n, having, '分组过滤（HAVING）');
       }
       if (windows.size) n = this.window(n, [...windows.values()]);
       if (q.distinct) n = this.distinct(n, items);
-      if (sort.length && !this.ordered(n)) n = this.sorter(n, sort, q.limit === undefined ? undefined : q.limit + (q.offset ?? 0), q.distinct);
-      if (q.limit !== undefined || q.offset) n = this.stopkey(n, q.limit ?? Infinity, q.offset ?? 0, 'COUNT STOPKEY', '取前 N 行');
+      if (sort.length && !this.ordered(n)) n = this.sorter(n, sort, q.limit === undefined || q.ties ? undefined : q.limit + (q.offset ?? 0), q.distinct);
+      if (q.limit !== undefined || q.offset) n = this.topRows(n, q, sort);
       for (const it of items) compile(it.e, n.schema); // 提前编译一次，让分组错误在规划阶段就报出来
       const out = this.attach(this.node({
         op: 'SELECT', label: 'SELECT STATEMENT', cn: '返回结果', children: [n], rows: n.rows, cost: n.cost, startup: n.startup, items,
@@ -280,8 +303,8 @@ export class Planner {
       }
       return { e, desc: o.desc, nullsFirst: o.nullsFirst ?? o.desc };
     });
-    if (sort.length) n = this.sorter(n, sort, q.limit === undefined ? undefined : q.limit + (q.offset ?? 0), false);
-    if (q.limit !== undefined || q.offset) n = this.stopkey(n, q.limit ?? Infinity, q.offset ?? 0, 'COUNT STOPKEY', '取前 N 行');
+    if (sort.length) n = this.sorter(n, sort, q.limit === undefined || q.ties ? undefined : q.limit + (q.offset ?? 0), false);
+    if (q.limit !== undefined || q.offset) n = this.topRows(n, q, sort);
     return this.choose([this.node({ op: 'SELECT', label: 'SELECT STATEMENT', cn: '返回结果', children: [n], rows: n.rows, cost: n.cost, startup: n.startup, items: cols, schema })]);
   }
 
@@ -342,15 +365,18 @@ export class Planner {
    * 改写之后就能参与连接方式的选择，不必逐行执行。做不到时返回 false，退回逐行过滤。
    */
   private unnest(raw: Expr, scope: Scope): boolean {
-    if (raw.k !== 'sub' || raw.kind === 'scalar') return false;
+    if (raw.k !== 'sub' || (raw.kind !== 'in' && raw.kind !== 'exists')) return false;
     const q = raw.q;
     if (q.hints.some((h) => h.name === 'NO_UNNEST')) return false;
     const dirty = (e: Expr) => { let bad = false; walk(e, (x) => { if (isAgg(x) || isWindow(x) || x.k === 'sub' || (x.k === 'col' && x.name === 'ROWNUM')) bad = true; }); return bad; };
     if (q.set && raw.kind !== 'in') return false;
-    const plain = !q.set && !q.ctes && !q.hier && !q.groupBy.length && !q.having && q.limit === undefined && !q.offset && !q.items.some((i) => dirty(i.e)) && !(q.where && dirty(q.where));
-    if (raw.x && dirty(raw.x)) return false;
-    const x = raw.x && bind(raw.x, scope, this.env);
-    if (x?.type === 'BOOL') return false; // 交给通用路径去报错
+    const width = raw.xs?.length ?? 1;
+    if (raw.not && width > 1) return false; // 多列 NOT IN 的 NULL 规则太绕，逐行判断最稳妥
+    const plain = !q.set && !q.gsets && !q.ctes && !q.hier && !q.groupBy.length && !q.having && q.limit === undefined && !q.offset && !q.items.some((i) => dirty(i.e)) && !(q.where && dirty(q.where));
+    const left = raw.xs ?? (raw.x ? [raw.x] : []);
+    if (left.some(dirty)) return false;
+    const xs = left.map((e) => bind(e, scope, this.env)), x = xs[0] as Expr | undefined;
+    if (xs.some((e) => e.type === 'BOOL')) return false; // 交给通用路径去报错
     const f = q.from[0];
     const t = f && !f.sub && !this.ctes.has(f.name) ? this.cat.tables.get(f.name) : undefined;
     const used = new Set(this.rels.map((r) => r.alias));
@@ -363,9 +389,9 @@ export class Planner {
       return !r?.table || r.nullable || !r.table.columns.find((c) => c.name === e.name)?.notNull;
     };
     let rel: Omit<Rel, 'bit' | 'deps'>;
-    let item: Expr | undefined;
+    let got: Expr[] = [];
     let inNullable = true;
-    if (t && plain && q.from.length === 1 && (raw.kind === 'exists' || (q.items.length === 1 && q.items[0].e.k !== 'star'))) {
+    if (t && plain && q.from.length === 1 && (raw.kind === 'exists' || (q.items.length === width && q.items.every((i) => i.e.k !== 'star')))) {
       const refs = new Map<string, Expr>();
       const inner: Scope = [{ alias: f.alias, name: t.name, columns: t.columns }];
       const env: BindEnv = { outer: this.outerResolver(scope, refs) };
@@ -376,8 +402,8 @@ export class Planner {
         return b;
       });
       if (raw.kind === 'in') {
-        item = lift(q.items[0].e);
-        inNullable = item.k !== 'col' || item.table !== alias || !t.columns.find((c) => c.name === (item as Expr & { k: 'col' }).name)!.notNull;
+        got = q.items.map((i) => lift(i.e));
+        inNullable = got.some((e) => e.k !== 'col' || e.table !== alias || !t.columns.find((c) => c.name === e.name)!.notNull);
       }
       this.cat.ensureStats(t);
       if (raw.not && x && (nullable(x) || inNullable) && on.some((p) => [...tablesOf(p)].some((a) => a !== alias))) return false;
@@ -387,17 +413,16 @@ export class Planner {
       const refs = new Map<string, Expr>();
       const p = this.child(scope, refs);
       const root = p.planSelect(q);
-      if (refs.size || root.schema.length !== 1) return false;
+      if (refs.size || root.schema.length !== width) return false;
       this.adopt(p);
       alias = `VW_NSO_${this.rels.length}`;
-      const col = 'C1';
-      root.schema = [{ ...root.schema[0], name: col }];
+      root.schema = root.schema.map((s, i) => ({ ...s, name: `C${i + 1}` }));
       rel = { alias, table: null, view: p.viewOf(root), indexes: [], left: false, dep: true, on: [], needed: new Set() };
-      item = { k: 'col', table: alias, name: col, pos: raw.pos, end: raw.end };
-      scope = [...scope, { alias, name: alias, columns: [{ name: col, type: root.schema[0].type as 'NUMBER' }] }];
+      got = root.schema.map((s) => ({ k: 'col', table: alias, name: s.name, pos: raw.pos, end: raw.end }));
+      scope = [...scope, { alias, name: alias, columns: root.schema.map((s) => ({ name: s.name, type: s.type as 'NUMBER' })) }];
     } else return false;
     if (this.rels.length >= 7) return false;
-    if (x) rel.on.unshift(bind({ k: 'bin', op: '=', l: x, r: item!, pos: raw.pos, end: raw.end }, scope, { outer: this.up?.outer }));
+    rel.on.unshift(...xs.map((l, i) => bind({ k: 'bin', op: '=', l, r: got[i], pos: raw.pos, end: raw.end }, scope, { outer: this.up?.outer })));
     rel.semi = !raw.not ? 'semi' : x && (nullable(x) || inNullable) ? 'na' : 'anti';
     this.rels.push({ ...rel, bit: 1 << this.rels.length, deps: 0 });
     const name = raw.kind === 'in' ? (raw.not ? 'NOT IN' : 'IN') : raw.not ? 'NOT EXISTS' : 'EXISTS';
@@ -414,7 +439,7 @@ export class Planner {
   }
 
   /** DELETE / UPDATE：先用同一套访问路径找到行，再交给修改算子。 */
-  planModify(kind: 'DELETE' | 'UPDATE', from: TableRef, where: Expr | undefined, hints: Hint[], sets: { col: string; e: Expr; pos: number; end: number }[] = []): PlanNode {
+  planModify(kind: 'DELETE' | 'UPDATE', from: TableRef, where: Expr | undefined, hints: Hint[], sets: SetItem[] = []): PlanNode {
     this.hints = hints;
     const scope = this.setup([from]);
     const t = this.rels[0].table;
@@ -422,12 +447,7 @@ export class Planner {
     this.env = { sub: (e) => this.planSub(e, scope) };
     const preds = conjuncts(where).flatMap((w) => (this.unnest(w, scope) ? [] : conjuncts(bind(w, scope, this.env))));
     for (const p of preds) if (p.type !== 'BOOL') throw new SqlError('WHERE 后面要跟条件', p.pos, p.end, '', 'ORA-00920');
-    const items = sets.map((s) => {
-      if (!t.columns.some((c) => c.name === s.col)) throw new SqlError(`列 ${s.col} 不存在`, s.pos, s.end, `${t.name} 的列有：${t.columns.map((c) => c.name).join('、')}`, 'ORA-00904');
-      const e = bind(s.e, scope, this.env);
-      walk(e, (x) => { if (isAgg(x) || isWindow(x)) throw new SqlError('SET 里不能使用聚合函数或窗口函数', x.pos, x.end, '', 'ORA-00934'); });
-      return { e, name: s.col };
-    });
+    const items = this.setItems(t, sets, scope);
     this.collectNeeded(this.rels.flatMap((r) => r.on));
     this.rels[0].needed = new Set(t.columns.map((c) => c.name));
     const { plans, tail } = this.enumerate(preds);
@@ -435,6 +455,118 @@ export class Planner {
       const n = tail.length ? this.filter(p, tail, '过滤') : p;
       return this.attach(this.node({ op: kind, label: `${kind} STATEMENT`, cn: kind === 'DELETE' ? '删除行' : '更新行', obj: t.name, alias: from.alias, children: [n], rows: n.rows, cost: n.cost, startup: n.cost, items }), items.map((i) => i.e), n);
     }));
+  }
+
+  private setItems(t: Table, sets: SetItem[], scope: Scope): { e: Expr; name: string }[] {
+    return sets.map((s, i) => {
+      const c = this.column(t, s.col, s);
+      if (sets.findIndex((x) => x.col === s.col) < i) throw new SqlError(`列 ${s.col} 重复赋值`, s.pos, s.end, '', 'ORA-00957');
+      return { e: this.value(orDefault(s.e, c), scope, 'SET'), name: s.col };
+    });
+  }
+  private column(t: Table, name: string, at: { pos: number; end: number }) {
+    const c = t.columns.find((x) => x.name === name);
+    if (!c) throw new SqlError(`列 ${name} 不存在`, at.pos, at.end, `${t.name} 的列有：${t.columns.map((x) => x.name).join('、')}`, 'ORA-00904');
+    return c;
+  }
+  /** 绑定一个要写进表里的值。 */
+  private value(raw: Expr, scope: Scope, where: string): Expr {
+    const e = bind(raw, scope, this.env);
+    if (e.type === 'BOOL') throw new SqlError(`${where} 里需要值，而不是条件`, e.pos, e.end, '用 CASE WHEN 条件 THEN 1 ELSE 0 END 把它变成值。', 'ORA-00936');
+    walk(e, (x) => { if (isAgg(x) || isWindow(x)) throw new SqlError(`${where} 里不能使用聚合函数或窗口函数`, x.pos, x.end, '先在子查询里算好。', 'ORA-00934'); });
+    return e;
+  }
+
+  /** MERGE：来源表左连接目标表，连上的更新，没连上的插入。 */
+  planMerge(m: Extract<Stmt, { k: 'merge' }>): PlanNode {
+    this.hints = m.hints;
+    const t = this.cat.tables.get(m.into.name);
+    const both = this.setup([{ ...m.using, join: 'first' }, { ...m.into, join: m.missing ? 'left' : 'inner', on: m.on }]);
+    if (!t) throw new SqlError('MERGE 的目标必须是一张表', m.into.pos, m.into.end, '', 'ORA-00903');
+    this.env = { sub: (e) => this.planSub(e, both) };
+    const [src] = both;
+    const cond = (raw: Expr | undefined, scope: Scope) => {
+      if (!raw) return undefined;
+      const e = bind(raw, scope, this.env);
+      if (e.type !== 'BOOL') throw new SqlError('WHERE 后面要跟条件', e.pos, e.end, '', 'ORA-00920');
+      return e;
+    };
+    const items = m.matched ? this.setItems(t, m.matched.sets, both) : [];
+    for (const s of m.matched?.sets ?? []) for (const p of this.rels[1].on) if (tablesOfCol(p, m.into.alias, s.col)) throw new SqlError(`${s.col} 出现在 ON 条件里，不能更新它`, s.pos, s.end, 'ON 用它来判断两行是否匹配；改了它，匹配关系就变了。', 'ORA-38104');
+    const matched = m.matched && { where: cond(m.matched.where, both), del: cond(m.matched.del, both) };
+    let missing: NonNullable<PlanNode['merge']>['missing'];
+    if (m.missing) {
+      const { vals, pos, end } = m.missing;
+      const cols = m.missing.cols?.map((c) => t.columns.indexOf(this.column(t, c.name, c))) ?? t.columns.map((_, i) => i);
+      if (vals.length !== cols.length) throw new SqlError(`VALUES 有 ${vals.length} 个值，但需要 ${cols.length} 个`, vals[0].pos, vals[vals.length - 1].end, `按顺序对应：${cols.map((i) => t.columns[i].name).join('、')}`, vals.length < cols.length ? 'ORA-00947' : 'ORA-00913');
+      // 没写到的列用默认值补上
+      const rest = t.columns.map((_, i) => i).filter((i) => !cols.includes(i) && t.columns[i].def);
+      missing = { cols: [...cols, ...rest], vals: [...vals.map((v, k) => orDefault(v, t.columns[cols[k]])), ...rest.map((i) => t.columns[i].def!)].map((v) => this.value(v, [src], 'VALUES')), where: cond(m.missing.where, [src]), pos, end };
+    }
+    const exprs = [...items.map((i) => i.e), matched?.where, matched?.del, ...(missing?.vals ?? []), missing?.where].filter((e): e is Expr => !!e);
+    this.collectNeeded([...exprs, ...this.rels[1].on]);
+    this.rels[1].needed = new Set(t.columns.map((c) => c.name));
+    const { plans, tail } = this.enumerate([]);
+    return this.choose(plans.map((p) => {
+      const n = tail.length ? this.filter(p, tail, '过滤') : p;
+      return this.attach(this.node({
+        op: 'MERGE', label: 'MERGE STATEMENT', cn: '合并到', obj: t.name, alias: m.into.alias, children: [n], rows: n.rows, cost: n.cost, startup: n.cost, items, merge: { matched, missing },
+        notes: [m.missing ? '来源表左连接目标表：连上的行去更新，目标一侧为空的行去插入' : '来源表和目标表做内连接，连上的行去更新', '先找齐所有行再动手，所以刚插入的行不会又被匹配到'],
+      }), exprs, n);
+    }));
+  }
+
+  // ---------- 递归 WITH ----------
+  /** 引用了自己的 WITH 子查询：先算初始分支，再拿每一轮的结果去算下一轮，直到不再产生新行。 */
+  private recursive(name: string, c: Cte, ref: TableRef): { p: Planner; root: PlanNode } {
+    const { q } = c, set = q.set, at = [ref.pos, ref.end] as const;
+    if (!set || set.op !== 'UNION ALL' || !fromRefs(set.r, name)) throw new SqlError(`${name} 引用了自己，必须写成“初始查询 UNION ALL 递归查询”`, ...at, `例如 WITH ${name} (n) AS (SELECT 1 FROM dual UNION ALL SELECT n + 1 FROM ${name} WHERE n < 10) …，引用自己的放在 UNION ALL 后面。`, 'ORA-32040');
+    if (fromRefs(set.l, name)) throw new SqlError(`${name} 的初始查询不能引用它自己`, set.l.pos, set.l.end, 'UNION ALL 前面负责给出第一批行，后面才能引用自己。', 'ORA-32043');
+    if (fromRefs(set.r, name) > 1) throw new SqlError(`递归查询里只能引用一次 ${name}`, set.r.pos, set.r.end, '', 'ORA-32042');
+    if (!c.cols) throw new SqlError(`递归的 WITH 子查询要写出列名`, ...at, `写成 WITH ${name} (列1, 列2) AS (…)。`, 'ORA-32039');
+    if (q.orderBy.length || q.limit !== undefined || q.offset) throw new SqlError('递归的 WITH 子查询里不能排序或限制行数', q.pos, q.end, '挪到外层查询里。', 'ORA-32486');
+    const { r } = set;
+    let bad = r.distinct || r.groupBy.length > 0 || !!r.gsets || !!r.set;
+    for (const i of r.items) walk(i.e, (x) => { if (isAgg(x)) bad = true; });
+    if (bad) throw new SqlError('递归查询里不能用 DISTINCT、GROUP BY、聚合函数和集合运算', r.pos, r.end, '先让递归跑完，再到外层去汇总或去重。', 'ORA-32486');
+
+    let ctes = c.ctes;
+    for (const x of q.ctes ?? []) ctes = new Map([...ctes, [x.name, { q: x.q, cols: x.cols, ctes }]]);
+    const p = new Planner(this.cat, this.opts, { ctes, ids: this.ids });
+    const A = p.planSelect(set.l);
+    const count = (n: PlanNode, e: SelectStmt) => { if (n.schema.length !== c.cols!.length) throw new SqlError(`${name} 声明了 ${c.cols!.length} 列，这个分支却有 ${n.schema.length} 列`, e.pos, e.end, '两个分支的列数都要和括号里的列名一致。', 'ORA-32038'); };
+    count(A, set.l);
+    const types = A.schema.map((s) => s.type), id = this.ids.n++;
+    const colsOf = () => c.cols!.map((n, i): Expr => ({ k: 'col', table: '', name: n, type: types[i], pos: ref.pos, end: ref.end }));
+    const step = (rows = Math.max(1, A.rows)) => {
+      const p2 = new Planner(this.cat, this.opts, { ctes: new Map([...ctes, [name, { q, ctes, pump: { id, cols: colsOf(), rows } }]]), ids: this.ids });
+      const root = p2.planSelect(r);
+      count(root, r);
+      return { p2, root };
+    };
+    let R = step();
+    // 初始分支写的是 NULL 时，类型由递归分支决定
+    if (types.some((x, i) => x === 'NULL' && R.root.schema[i].type !== 'NULL')) { types.forEach((x, i) => { if (x === 'NULL') types[i] = R.root.schema[i].type; }); R = step(); }
+    R.root.schema.forEach((s, i) => { if (s.type !== types[i] && s.type !== 'NULL') throw new SqlError(`${name} 的 ${c.cols![i]} 列类型前后不一致：初始查询是 ${types[i]}，递归查询是 ${s.type}`, r.pos, r.end, '用 TO_CHAR、TO_NUMBER 或 CAST 转成同一种类型。', 'ORA-01790'); });
+    // 递归往往越滚越大，只按初始的行数选连接方式会吃亏：取“第一轮的输入”和“第一轮的输出”的几何平均，重新规划一次
+    const grown = R.root.rows;
+    if (grown > Math.max(1, A.rows) * 2) R = step(Math.sqrt(Math.max(1, A.rows) * grown));
+    p.adopt(R.p2);
+    const cols = colsOf(), schema: Slot[] = cols.map((e, i) => ({ key: exprText(e), name: c.cols![i], type: types[i] }));
+    const LOOPS = 5, rows = A.rows + grown * LOOPS, self = rows * COST.cpuRow;
+    const n = this.node({
+      op: 'RECURSIVE', label: 'UNION ALL (RECURSIVE WITH)', cn: '一轮轮递归', pump: id, rows, self, cost: A.cost + R.root.cost * LOOPS + self, startup: A.startup, schema,
+      children: [{ ...A, label: 'SELECT', cn: '初始查询，只跑一次' }, { ...R.root, label: 'SELECT', cn: '递归查询，每轮一次' }],
+      notes: ['每一轮只拿上一轮新得到的行往下算，某一轮没有产生新行就结束', `要跑几轮事先不知道，估算时一律按 ${LOOPS} 轮算，所以这里的行数常常估不准`],
+    });
+    this.trace.rewrites.push(`${name} 引用了自己，按递归执行：先跑初始查询，再反复跑递归查询`);
+    return { p, root: this.node({ op: 'SELECT', label: 'SELECT', cn: '递归结果', children: [n], rows, cost: n.cost, startup: n.startup, schema, items: cols.map((e, i) => ({ e, name: c.cols![i] })) }) };
+  }
+  /** 递归分支里引用自己的地方：直接读上一轮的行。 */
+  private pumpView(name: string, w: NonNullable<Cte['pump']>): PlanNode {
+    const schema: Slot[] = w.cols.map((e) => ({ key: exprText(e), name: (e as Expr & { k: 'col' }).name, type: e.type! }));
+    const n = this.node({ op: 'PUMP', label: 'RECURSIVE WITH PUMP', cn: '取上一轮的行', obj: name, pump: w.id, rows: w.rows, schema });
+    return this.node({ op: 'SELECT', label: 'SELECT', cn: name, children: [n], rows: w.rows, schema, items: w.cols.map((e, i) => ({ e, name: schema[i].name })) });
   }
 
   // ---------- 准备 ----------
@@ -447,14 +579,18 @@ export class Planner {
       seen.add(ref.alias);
       const cte = ref.sub ? undefined : this.ctes.get(ref.name);
       if (ref.sub || cte) {
-        const p = new Planner(this.cat, this.opts, { ctes: cte?.ctes ?? this.ctes, ids: this.ids });
-        const root = p.planSelect(ref.sub ?? cte!.q);
+        // 引用自己才算递归；但 WITH emp AS (SELECT … FROM emp) 指的是同名的表
+        const self = !!cte && !cte.pump && fromRefs(cte.q, ref.name) > 0 && (!this.cat.tables.has(ref.name) || (!!cte.cols && cte.q.set?.op === 'UNION ALL' && !fromRefs(cte.q.set.l, ref.name)));
+        let p = new Planner(this.cat, this.opts, { ctes: cte?.ctes ?? this.ctes, ids: this.ids });
+        let root: PlanNode;
+        if (self) ({ p, root } = this.recursive(ref.name, cte, ref));
+        else root = cte?.pump ? this.pumpView(ref.name, cte.pump) : p.planSelect(ref.sub ?? cte!.q);
         this.adopt(p);
-        if (cte?.cols) {
+        if (cte?.cols && !self) {
           if (cte.cols.length !== root.schema.length) throw new SqlError(`${ref.name} 声明了 ${cte.cols.length} 列，实际查询有 ${root.schema.length} 列`, ref.pos, ref.end, '', 'ORA-32038');
           root.schema = root.schema.map((s, k) => ({ ...s, name: cte.cols![k] }));
         }
-        if (cte) this.trace.rewrites.push(`WITH 子查询 ${ref.name} 就地展开成内联视图`);
+        if (cte && !self && !cte.pump) this.trace.rewrites.push(`WITH 子查询 ${ref.name} 就地展开成内联视图`);
         scope.push({ alias: ref.alias, name: ref.name, columns: root.schema.map((s) => ({ name: s.name, type: s.type as 'NUMBER' })) });
         this.rels.push({ alias: ref.alias, table: null, view: p.viewOf(root), indexes: [], left: ref.join === 'left', dep: ref.join === 'left', on: [], needed: new Set(), bit: 1 << i, deps: 0 });
         return;
@@ -473,7 +609,10 @@ export class Planner {
       const rel = this.rels[i];
       if (ref.join === 'right' || ref.join === 'full') { rel.outer = ref.join; rel.dep = true; }
       rel.nullable = rel.left || ref.join === 'full' || from.slice(i + 1).some((f) => f.join === 'right' || f.join === 'full');
-      if (ref.using) { rel.on = this.using(ref, scope.slice(0, i), scope[i]); return; }
+      const same = ref.natural ? scope[i].columns.filter((c) => scope.slice(0, i).some((l) => l.columns.some((x) => x.name === c.name))).map((c) => ({ name: c.name, pos: ref.pos, end: ref.end })) : undefined;
+      if (same) this.trace.rewrites.push(same.length ? `NATURAL JOIN ${ref.name} 按同名的列 ${same.map((c) => c.name).join('、')} 连接` : `NATURAL JOIN ${ref.name}：两边没有同名的列，成了笛卡尔积`);
+      const using = same ?? ref.using;
+      if (using) { rel.on = this.using(using, ref.join, scope.slice(0, i), scope[i]); return; }
       if (!ref.on) return;
       // ON 里只能看到它左边（含自己）的表
       const b = bind(ref.on, scope.slice(0, i + 1), { outer: this.up?.outer, merged: this.merged });
@@ -485,14 +624,14 @@ export class Planner {
   }
 
   /** JOIN … USING (c)：等价于 左.c = 右.c，并且合并成一列，不带表名引用也不会有歧义。 */
-  private using(ref: TableRef, left: Scope, right: Scope[number]): Expr[] {
+  private using(cols: NonNullable<TableRef['using']>, join: TableRef['join'], left: Scope, right: Scope[number]): Expr[] {
     const both = [...left, right];
-    return ref.using!.map(({ name, pos, end }) => {
+    return cols.map(({ name, pos, end }) => {
       const at = { pos, end };
       const l = bind({ k: 'col', name, ...at }, left, { merged: this.merged }), r = bind({ k: 'col', table: right.alias, name, ...at }, [right]);
       if (l.k === 'col') this.folded.add(`${l.table}.${name}`);
       this.folded.add(`${right.alias}.${name}`);
-      this.merged.set(name, ref.join === 'right' ? r : ref.join === 'full' ? bind({ k: 'fn', name: 'NVL', args: [l, r], ...at }, both) : l);
+      this.merged.set(name, join === 'right' ? r : join === 'full' ? bind({ k: 'fn', name: 'NVL', args: [l, r], ...at }, both) : l);
       return bind({ k: 'bin', op: '=', l, r, ...at }, both);
     });
   }
@@ -1156,18 +1295,30 @@ export class Planner {
     const cost = c.startup + Math.max(0, c.cost - c.startup) * f;
     return this.node({ op: 'STOPKEY', label, cn, children: [c], rows, cost, self: cost - c.cost, startup: c.startup, schema: numbered ? [...c.schema, { key: 'ROWNUM', name: 'ROWNUM', type: 'NUMBER' }] : c.schema, numbered: numbered || undefined, limit, offset, order: c.order, consts: c.consts, notes: numbered && limit === Infinity ? ['ROWNUM 在这里编号：先于分组和排序，所以排序之后它看上去是乱的'] : cost < c.cost - 0.01 ? ['取够行数就停，下层不必跑完'] : [] });
   }
-  private aggregate(c: PlanNode, groups: Expr[], aggs: Expr[]): PlanNode {
+  private topRows(c: PlanNode, q: SelectStmt, sort: SortKey[]): PlanNode {
+    const n = this.stopkey(c, q.limit ?? Infinity, q.offset ?? 0, 'COUNT STOPKEY', '取前 N 行');
+    return q.ties && sort.length ? { ...n, ties: sort, cn: '取前 N 行（含并列）', notes: [...n.notes, 'WITH TIES：取够之后继续往下看，排序键和最后一行相同的也输出'] } : n;
+  }
+  private aggregate(c: PlanNode, groups: Expr[], aggs: Expr[], gsets?: { kind: string; sets: number[][] }, grouping: Expr[] = []): PlanNode {
     const slot = (e: Expr): Slot => ({ key: exprText(e), name: exprText(e), type: e.type! });
     groups.forEach((g) => compile(g, c.schema));
-    if (!groups.length) {
+    if (!groups.length && (gsets?.sets.length ?? 1) === 1) {
       const self = c.rows * COST.cpuRow;
       return this.attach(this.node({ op: 'SCALAR_AGG', label: 'SORT AGGREGATE', cn: '整体聚合', children: [c], rows: 1, cost: c.cost + self, self, startup: c.cost + self, schema: aggs.map(slot), groups, aggs }), aggs, c);
     }
     let n = 1;
     for (const g of groups) { const s = g.k === 'col' ? this.colStats(g.table!, g.name).s : undefined; n *= s ? s.ndv + (s.nulls ? 1 : 0) : Math.max(1, c.rows / 10); }
-    const rows = Math.max(Math.min(1, c.rows), Math.min(n, c.rows));
-    const self = c.rows * COST.hashRow + rows * COST.cpuRow;
-    return this.attach(this.node({ op: 'HASH_AGG', label: 'HASH GROUP BY', cn: '哈希分组', children: [c], rows, cost: c.cost + self, self, startup: c.cost + self, schema: [...groups, ...aggs].map(slot), groups, aggs }), [...groups, ...aggs], c);
+    const card = (g: Expr) => { const s = g.k === 'col' ? this.colStats(g.table!, g.name).s : undefined; return s ? s.ndv + (s.nulls ? 1 : 0) : Math.max(1, c.rows / 10); };
+    const rows = gsets ? gsets.sets.reduce((a, s) => a + Math.max(1, Math.min(c.rows, s.reduce((x, i) => x * card(groups[i]), 1))), 0) : Math.max(Math.min(1, c.rows), Math.min(n, c.rows));
+    const self = c.rows * COST.hashRow * (gsets?.sets.length ?? 1) + rows * COST.cpuRow;
+    if (gsets) {
+      const text = gsets.sets.map((s) => `(${s.map((i) => exprText(groups[i])).join(', ')})`);
+      return this.attach(this.node({
+        op: 'HASH_AGG', label: `HASH GROUP BY ${gsets.kind}`, cn: '多级分组', children: [c], rows, cost: c.cost + self, self, startup: c.cost + self, schema: [...groups, ...aggs, ...grouping].map(slot), groups, aggs, gsets: gsets.sets, grouping,
+        notes: [`下层只读一遍，每一行同时累加到 ${gsets.sets.length} 种分组里：${text.slice(0, 8).join('、')}${text.length > 8 ? ' 等' : ''}`, '被汇总掉的列显示为 NULL；数据本身也有 NULL 时，用 GROUPING(列) 区分，小计行为 1'],
+      }), [...groups, ...aggs], c);
+    }
+    return this.attach(this.node({ op: 'HASH_AGG', label: 'HASH GROUP BY', cn: '哈希分组', children: [c], rows, cost: c.cost + self, self, startup: c.cost + self, schema: [...groups, ...aggs, ...grouping].map(slot), groups, aggs, grouping: grouping.length ? grouping : undefined }), [...groups, ...aggs], c);
   }
   private window(c: PlanNode, windows: Expr[]): PlanNode {
     for (const w of windows) kids(w).forEach((k) => compile(k, c.schema));
@@ -1263,6 +1414,8 @@ export function planText(n: PlanNode): string {
     case 'INDEX_SCAN': return `${n.alias} 索引 ${n.obj}${n.scan!.desc ? ' 反向' : ''}`;
     case 'TABLE_ROWID': return `${n.alias} 索引 ${n.children[0].obj}${n.children[0].scan!.desc ? ' 反向' : ''}＋回表`;
     case 'DUAL': return 'DUAL';
+    case 'RECURSIVE': return `${planText(n.children[0])} ↻ ${planText(n.children[1])}`;
+    case 'PUMP': return '上一轮';
     case 'CONNECT_BY': return `(${planText(n.children[0])}) ↳ (${planText(n.children[1])})`;
     case 'VIEW': return `${n.alias}〔${planText(n.children[0])}〕`;
     case 'NL_JOIN': return `(${planText(n.children[0])}) ⟳${n.semi ? (n.semi === 'semi' ? '半' : '反') : ''} (${planText(n.children[1])})`;

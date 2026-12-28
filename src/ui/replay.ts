@@ -26,6 +26,8 @@ export interface Frame {
   sort: Map<number, { n: number; done: boolean }>;
   /** 合并连接两侧指针当前停在哪个键上 */
   merge: Map<number, { l: string; r: string; c: number }>;
+  /** 递归 WITH 跑到第几轮，以及最近 40 轮各拿到多少行 */
+  level: Map<number, { n: number; rows: number[] }>;
 }
 
 const EVERY = 2500;
@@ -47,7 +49,7 @@ export class Replay {
     const b = this.res.before;
     return {
       i: 0, ops: new Map(), frames: [...b.frames], lru: new Map(b.order.map((p) => [p, 0])), reads: new Map(), logical: 0, physical: 0, out: 0, active: -1,
-      trees: new Map(b.trees.map((t) => [t.name, { root: t.root, nodes: t.nodes }])), hash: new Map(), groups: new Map(), sort: new Map(), merge: new Map(),
+      trees: new Map(b.trees.map((t) => [t.name, { root: t.root, nodes: t.nodes }])), hash: new Map(), groups: new Map(), sort: new Map(), merge: new Map(), level: new Map(),
     };
   }
   seek(i: number): Frame {
@@ -78,7 +80,7 @@ function clone(f: Frame): Frame {
   return {
     ...f, ops: new Map([...f.ops].map(([k, v]) => [k, { ...v }])), frames: [...f.frames], lru: new Map(f.lru), reads: new Map(f.reads),
     trees: new Map([...f.trees].map(([k, v]) => [k, { ...v }])), hash: new Map([...f.hash].map(([k, v]) => [k, [...v]])),
-    groups: new Map([...f.groups].map(([k, v]) => [k, new Map(v)])), sort: new Map([...f.sort].map(([k, v]) => [k, { ...v }])), merge: new Map(f.merge),
+    groups: new Map([...f.groups].map(([k, v]) => [k, new Map(v)])), sort: new Map([...f.sort].map(([k, v]) => [k, { ...v }])), merge: new Map(f.merge), level: new Map(f.level),
   };
 }
 
@@ -93,7 +95,7 @@ function apply(f: Frame, e: Ev, res: RunResult) {
   switch (e.t) {
     case 'open':
       o.starts++; o.open = true;
-      f.hash.delete(e.op); f.groups.delete(e.op); f.sort.delete(e.op); f.merge.delete(e.op);
+      f.hash.delete(e.op); f.groups.delete(e.op); f.sort.delete(e.op); f.merge.delete(e.op); f.level.delete(e.op);
       break;
     case 'close': o.open = false; break;
     case 'row': o.rows++; if (e.op === res.plan?.id) f.out++; break;
@@ -129,6 +131,7 @@ function apply(f: Frame, e: Ev, res: RunResult) {
     case 'group': { const g = f.groups.get(e.op) ?? new Map(); g.set(e.key, e.n); f.groups.set(e.op, g); f.group = { op: e.op, key: e.key }; break; }
     case 'sort': f.sort.set(e.op, { n: e.n, done: e.done }); break;
     case 'merge': f.merge.set(e.op, { l: e.l, r: e.r, c: e.c }); break;
+    case 'level': f.level.set(e.op, { n: e.n, rows: [...(f.level.get(e.op)?.rows ?? []).slice(-39), e.rows] }); break;
   }
 }
 
@@ -144,17 +147,18 @@ export function describe(e: Ev, res: RunResult, node?: PlanNode): string {
   const n = node ?? [...walkPlan(res.plan!)].find((x) => x.id === e.op);
   const who = n ? n.cn + (n.obj ? ` ${n.obj}` : '') : '';
   switch (e.t) {
-    case 'open': return n?.op === 'NL_JOIN' ? '嵌套循环启动，先向外层要第一行' : n?.op === 'HASH_JOIN' ? '哈希连接启动，先读构建侧，建哈希表' : n?.op === 'SET_HASH' ? `${n.cn}：先把右边的查询跑完，放进哈希表` : n?.op === 'CONNECT_BY' ? '层次展开启动，先找出所有的根' : `启动「${who}」`;
+    case 'open': return n?.op === 'NL_JOIN' ? '嵌套循环启动，先向外层要第一行' : n?.op === 'HASH_JOIN' ? '哈希连接启动，先读构建侧，建哈希表' : n?.op === 'SET_HASH' ? `${n.cn}：先把右边的查询跑完，放进哈希表` : n?.op === 'RECURSIVE' ? '递归启动，先跑初始查询，得到第一批行' : n?.op === 'MERGE' ? '合并启动，先把来源表和目标表连接起来，找出谁能匹配上' : n?.op === 'CONNECT_BY' ? '层次展开启动，先找出所有的根' : `启动「${who}」`;
     case 'close': return `「${who}」已经没有更多行了`;
     case 'page': return `${e.write ? '修改' : '读'}${e.kind === 'index' ? '索引块' : '数据块'} ${e.obj} #${e.page}：${e.hit ? '在缓冲池里找到，只算一次逻辑读' : `缓冲池里没有，从磁盘读入第 ${e.frame + 1} 格（物理读）`}${e.evicted !== undefined ? `，淘汰了最久未用的 #${e.evicted}${e.flushed ? '（脏块，先写回磁盘）' : ''}` : ''}`;
     case 'row': if (n?.op === 'CONNECT_BY') { const lv = Number(e.row[n.schema.findIndex((s) => s.key === 'LEVEL')]); return `${lv === 1 ? '输出一个根' : `输出第 ${lv} 层的一行`}：${rowText(e.row, n)}`; }
       return n?.op === 'SELECT' ? `输出一行结果：${rowText(e.row, n)}` : `「${who}」向上交出一行：${rowText(e.row, n)}`;
-    case 'skip': return n?.op === 'SET_HASH' ? `${n.setOp === 'MINUS' ? '右边也有，或者已经输出过' : '右边没有，或者已经输出过'}，丢弃：${rowText(e.row, n)}` : n?.op === 'STOPKEY' ? `跳过 OFFSET 之前的行：${rowText(e.row, n)}` : `不满足条件，丢弃：${rowText(e.row, n)}`;
+    case 'skip': return n?.op === 'SET_HASH' ? `${n.setOp === 'MINUS' ? '右边也有，或者已经输出过' : '右边没有，或者已经输出过'}，丢弃：${rowText(e.row, n)}` : n?.op === 'MERGE' ? `这一行没有对应的分支要执行，跳过：${rowText(e.row, n.children[0])}` : n?.op === 'STOPKEY' ? `跳过 OFFSET 之前的行：${rowText(e.row, n)}` : `不满足条件，丢弃：${rowText(e.row, n)}`;
     case 'build': return `按键值 ${showKey(e.key)} 计算哈希，放进第 ${e.bucket + 1} 号桶`;
     case 'probe': return `用键值 ${showKey(e.key)} 探测第 ${e.bucket + 1} 号桶：${e.found ? `找到 ${e.found} 个匹配` : '没有匹配'}`;
     case 'group': return n?.op === 'DISTINCT' ? (e.fresh ? `第一次见到「${e.key}」，保留` : `「${e.key}」已经出现过，丢弃`) : e.fresh ? `新建分组「${e.key}」` : `累加到分组「${e.key}」，现有 ${e.n} 行`;
     case 'sort': return e.done ? `全部 ${e.n} 行排序完毕，开始依次输出` : `放入排序区，已有 ${e.n} 行`;
     case 'merge': return e.c === 0 ? `左右两边的键都是 ${e.l}，匹配` : e.c > 0 ? `左边 ${e.l}，右边 ${e.r}：右边的小，右边前进` : e.r === '（读完了）' ? '右边已经读完，不会再有匹配，提前结束' : `左边 ${e.l}，右边 ${e.r}：左边的小，左边前进`;
+    case 'level': return `第 ${e.n} 轮递归：把上一轮得到的 ${e.rows} 行交给递归查询`;
     case 'stop': return `已经取够 ${e.n} 行，通知下层停工`;
     case 'dml': return `${e.action}一行：${rowText(e.row, undefined)}（块 #${ridPage(e.rid)}，槽 ${ridSlot(e.rid)}）`;
     case 'bt': return describeTree(e.ev);

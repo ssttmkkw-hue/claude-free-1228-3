@@ -2,10 +2,10 @@ import { exprText, isAgg, isWindow, mapExpr, walk, type Expr, type SelectStmt, t
 import { BPlusTree, type BNode, type Entry } from './btree';
 import { compileIndex, gatherIndex, gatherTable, indexable, keyOf, tableRows, type Index, type Table } from './catalog';
 import { bind, compile } from './expr';
-import { exec, insertRows, withSubs, type ExecCtx, type Gen } from './executor';
+import { checkRow, exec, insertRows, withSubs, type ExecCtx, type Gen } from './executor';
 import { lex, type Token } from './lexer';
 import { parse } from './parser';
-import { walkPlan, type OptTrace, type PlanNode } from './plan';
+import { orDefault, walkPlan, type OptTrace, type PlanNode } from './plan';
 import { Planner, type PlanOptions } from './planner';
 import { BufferPool, newHeapPage, type HeapPage } from './storage';
 import type { Ev } from './trace';
@@ -51,6 +51,47 @@ export interface DbDump {
   nextId: number;
   tables: Table[];
   indexes: { name: string; table: string; columns: string[]; unique: boolean; primary: boolean; exprs?: (Expr | null)[]; maxKeys: number; root: number; nodes: BNode[] }[];
+}
+
+/** 绑定 CHECK 约束。它只能看本行的列，且结果必须始终如一。 */
+function checkExpr(raw: Expr, name: string, columns: Column[]): Expr {
+  walk(raw, (x) => {
+    if (x.k === 'sub') throw new SqlError('CHECK 约束里不能有子查询', x.pos, x.end, '它只能检查这一行自己的列。', 'ORA-02251');
+    if (x.k === 'col' && x.name === 'SYSDATE' && !x.table) throw new SqlError('CHECK 约束里不能用 SYSDATE', x.pos, x.end, '今天合格的行，明天可能就不合格了。', 'ORA-02436');
+  });
+  const e = bind(raw, [{ alias: '', name, columns }]);
+  walk(e, (x) => { if (isAgg(x) || isWindow(x)) throw new SqlError('CHECK 约束里不能用聚合函数或窗口函数', x.pos, x.end, '', 'ORA-00934'); });
+  if (e.type !== 'BOOL') throw new SqlError('CHECK 里要写条件', raw.pos, raw.end, '例如 CHECK (score BETWEEN 0 AND 100)。', 'ORA-00920');
+  return mapExpr(e, (x) => ({ ...x, pos: 0, end: 1 }));
+}
+/** 检查 DEFAULT 表达式能不能用：不能引用列，类型要和列相符。 */
+function checkDefault(c: Column) {
+  const e = c.def!;
+  walk(e, (x) => {
+    if (x.k === 'col' && !(x.name === 'SYSDATE' && !x.table)) throw new SqlError('DEFAULT 里不能引用列', x.pos, x.end, /[一-鿿]/.test(x.name) ? '如果它是字符串，请用英文单引号包住。' : '默认值可以是常量，也可以用 SYSDATE 和函数计算。', 'ORA-00984');
+    if (x.k === 'sub') throw new SqlError('DEFAULT 里不能有子查询', x.pos, x.end, '', 'ORA-02251');
+    if (isAgg(x) || isWindow(x)) throw new SqlError('DEFAULT 里不能用聚合函数或窗口函数', x.pos, x.end, '', 'ORA-00934');
+  });
+  const b = bind(e, []), v = compile(b, [])([]) as Value;
+  if (b.type === 'BOOL') throw new SqlError('DEFAULT 需要值，而不是条件', e.pos, e.end, '', 'ORA-00936');
+  if (v !== null) checkRow({ name: '', columns: [c] } as Table, [v], e);
+}
+/** SELECT 的一列对应的建表定义：直接取自某张表的列就沿用它的类型和长度。 */
+function columnFrom(plan: PlanNode, i: number, name: string, columnsOf: (n: PlanNode) => Column[] | undefined): Column {
+  let n: PlanNode | undefined = plan, at = i;
+  // 穿过内联视图，一层层找到这一列的出处
+  for (let hop = 0; n && hop < 20; hop++) {
+    const e: Expr | undefined = n.items?.[at]?.e;
+    if (e?.k !== 'col' || e.outer) break;
+    const src: PlanNode | undefined = [...walkPlan(n)].find((x) => x !== n && x.alias === e.table && (x.op === 'VIEW' || columnsOf(x)));
+    if (!src) break;
+    const c = columnsOf(src)?.find((x) => x.name === e.name);
+    if (c) return { name, type: c.type, size: c.size, prec: c.prec, scale: c.scale, notNull: false };
+    at = src.schema.findIndex((s) => s.name === e.name);
+    n = src;
+  }
+  const type = plan.schema[i].type as Column['type'];
+  return { name, type, size: type === 'VARCHAR2' ? 4000 : 7, notNull: false };
 }
 
 /** 绑定并检查函数索引的表达式。存下来的表达式不带表别名，也不带源码位置。 */
@@ -148,7 +189,7 @@ export class Database {
 
   private ctx(pool = this.pool, plan?: PlanNode): ExecCtx {
     return withSubs({
-      tables: this.tables, indexes: this.indexes, pool, undo: [], side: [], tap: { full: false, count: () => {}, skip: () => {} },
+      tables: this.tables, indexes: this.indexes, pool, undo: [], side: [], work: new Map(), tally: { updated: 0, deleted: 0, inserted: 0 }, tap: { full: false, count: () => {}, skip: () => {} },
       subs: new Map(plan ? [...walkPlan(plan)].flatMap((n) => (n.subs ?? []).map((s) => [s.id, s.plan] as const)) : []),
       pageOf: (id) => this.heap.get(id)!,
       allocHeap: (t) => { const p = newHeapPage(this.alloc()); this.heap.set(p.id, p); t.pages.push(p); return p; },
@@ -183,7 +224,8 @@ export class Database {
     }
   }
 
-  private dispatch(src: string, stmt: Stmt, opts: PlanOptions & { pool?: BufferPool }): RunResult {
+  /** dry 表示只做到生成计划为止，不碰数据（EXPLAIN PLAN）。 */
+  private dispatch(src: string, stmt: Stmt, opts: PlanOptions & { pool?: BufferPool }, dry = false): RunResult {
     const t0 = performance.now();
     const pool = opts.pool ?? this.pool;
     const sql = src.slice(stmt.pos, stmt.end);
@@ -195,15 +237,14 @@ export class Database {
       ({ id: 0, op, label, cn, obj, children: [], schema: [], rows, cost: 0, startup: 0, self: 0, access: [], filters: [], notes: [] });
 
     switch (stmt.k) {
-      case 'explain':
+      case 'explain': return { ...this.dispatch(src, stmt.q, opts, true), stmt, sql, tokens: res.tokens, explainOnly: true, message: '只生成了执行计划，没有执行。', ms: performance.now() - t0 };
       case 'select': {
-        const q = stmt.k === 'explain' ? stmt.q : stmt;
-        const { plan, opt } = this.plan(q, opts, pool.capacity);
+        const { plan, opt } = this.plan(stmt, opts, pool.capacity);
         res.plan = plan;
         res.opt = opt;
         res.columns = plan.schema.map((s) => ({ name: s.name, type: s.type }));
         this.snapshotPlan(res, plan, pool);
-        if (stmt.k === 'explain') { res.explainOnly = true; res.message = '只生成了执行计划，没有执行。'; break; }
+        if (dry) break;
         const ctx = this.ctx(pool, plan);
         this.record(res, exec(plan, ctx), ctx, true);
         res.message = `返回 ${res.affected} 行`;
@@ -216,12 +257,15 @@ export class Database {
           if (i < 0) throw new SqlError(`列 ${c.name} 不存在`, c.pos, c.end, `${t.name} 的列有：${t.columns.map((x) => x.name).join('、')}`, 'ORA-00904');
           return i;
         }) ?? t.columns.map((_, i) => i);
+        // 没列出来的列用默认值；默认值每行现算
+        const lazy = t.columns.map((c, i) => (c.def && !names.includes(i) ? compile(bind(c.def, []), []) : null));
+        const defaults = (): Row => lazy.map((f) => (f ? (f([]) as Value) : null));
         const rows = stmt.rows.map((r) => {
           const pos = r[0].pos, end = r[r.length - 1].end;
           if (r.length !== names.length) throw new SqlError(`VALUES 有 ${r.length} 个值，但需要 ${names.length} 个`, pos, end, `按顺序对应：${names.map((i) => t.columns[i].name).join('、')}`, r.length < names.length ? 'ORA-00947' : 'ORA-00913');
-          const row: Row = t.columns.map(() => null);
-          r.forEach((e, k) => {
-            const b = bind(e, []);
+          const row = defaults();
+          r.forEach((raw, k) => {
+            const b = bind(orDefault(raw, t.columns[names[k]]), []);
             if (b.type === 'BOOL') throw new SqlError('VALUES 里需要值，而不是条件', b.pos, b.end);
             row[names[k]] = compile(b, [])([]) as Value;
           });
@@ -237,10 +281,11 @@ export class Database {
           const src = { ...shift(plan), label: 'SELECT', cn: '数据来源' };
           Object.assign(top, { children: [src], rows: plan.rows, cost: plan.cost });
           res.opt = opt;
-          from = { plan: src, pos: stmt.q.pos, end: stmt.q.end, map: (r) => { const row: Row = t.columns.map(() => null); r.forEach((v, k) => (row[names[k]] = v)); return row; } };
+          from = { plan: src, pos: stmt.q.pos, end: stmt.q.end, map: (r) => { const row = defaults(); r.forEach((v, k) => (row[names[k]] = v)); return row; } };
         }
         res.plan = top;
         this.snapshotPlan(res, top, pool, t.name);
+        if (dry) break;
         const ctx = this.ctx(pool, top);
         this.atomic(ctx, () => this.record(res, insertRows(0, t, rows, ctx, from), ctx, false));
         res.message = `已插入 ${res.affected} 行`;
@@ -253,15 +298,39 @@ export class Database {
         res.plan = pl.planModify(stmt.k === 'delete' ? 'DELETE' : 'UPDATE', stmt.from, stmt.where, stmt.hints, stmt.k === 'update' ? stmt.sets : []);
         res.opt = pl.trace;
         this.snapshotPlan(res, res.plan, pool, t.name);
+        if (dry) break;
         const ctx = this.ctx(pool, res.plan);
         this.atomic(ctx, () => this.record(res, exec(res.plan!, ctx), ctx, false));
         res.message = `已${stmt.k === 'delete' ? '删除' : '更新'} ${res.affected} 行`;
         break;
       }
-      case 'createTable':
-        this.createTable(stmt.name, stmt.cols, stmt.pk, stmt.uniques);
+      case 'merge': {
+        const pl = new Planner(this.view(pool.capacity), opts);
+        res.plan = pl.planMerge(stmt);
+        res.opt = pl.trace;
+        this.snapshotPlan(res, res.plan, pool, stmt.into.name);
+        if (dry) break;
+        const ctx = this.ctx(pool, res.plan);
+        this.atomic(ctx, () => this.record(res, exec(res.plan!, ctx), ctx, false));
+        const { updated, deleted, inserted } = ctx.tally;
+        res.message = `已合并 ${res.affected} 行：更新 ${updated}，插入 ${inserted}${stmt.matched?.del ? `，删除 ${deleted}` : ''}`;
+        break;
+      }
+      case 'createTable': {
+        if (stmt.as) { this.createAs(res, stmt, stmt.as, opts, pool, root); break; }
+        for (const c of stmt.cols) if (c.def) { checkDefault(c); c.def = mapExpr(c.def, (x) => ({ ...x, pos: 0, end: 1 })); }
+        const used = new Set<string>();
+        const checks = stmt.checks.map((c, i) => {
+          const name = c.name ?? `CK_${stmt.name}_${i + 1}`;
+          if (used.has(name)) throw new SqlError(`约束名 ${name} 重复`, c.e.pos, c.e.end, '', 'ORA-02264');
+          used.add(name);
+          return { name, e: checkExpr(c.e, stmt.name, stmt.cols) };
+        });
+        const t = this.createTable(stmt.name, stmt.cols, stmt.pk, stmt.uniques);
+        if (checks.length) t.checks = checks;
         res.message = `表 ${stmt.name} 已创建`;
         break;
+      }
       case 'createIndex': {
         const t = this.table(stmt.table, stmt.tpos);
         const exprs = stmt.cols.map((c) => (c.e ? indexExpr(c.e, t) : null));
@@ -274,10 +343,7 @@ export class Database {
       }
       case 'dropTable': {
         const t = this.table(stmt.name, stmt.end - stmt.name.length);
-        for (const n of this.indexNames(t.name)) this.dropIndex(n);
-        this.pool.discard(t.pages.map((p) => p.id));
-        for (const p of t.pages) this.heap.delete(p.id);
-        this.tables.delete(t.name);
+        this.dropTable(t);
         res.message = `表 ${t.name} 已删除`;
         break;
       }
@@ -313,6 +379,42 @@ export class Database {
     }
     res.ms = performance.now() - t0;
     return res;
+  }
+
+  /** CREATE TABLE … AS SELECT：按查询的输出列建表，再把结果灌进去。 */
+  private createAs(res: RunResult, stmt: Extract<Stmt, { k: 'createTable' }>, q: SelectStmt, opts: PlanOptions, pool: BufferPool, root: (op: PlanNode['op'], label: string, cn: string, obj?: string, rows?: number) => PlanNode) {
+    const { plan, opt } = this.plan(q, opts, pool.capacity);
+    const { names } = stmt;
+    if (names && names.length !== plan.schema.length) throw new SqlError(`给出了 ${names.length} 个列名，查询却返回 ${plan.schema.length} 列`, names[0].pos, names[names.length - 1].end, '', 'ORA-01730');
+    const cols = plan.schema.map((s, i) => {
+      const e = plan.items?.[i]?.e, name = names?.[i].name ?? s.name;
+      const at = e && e.end > e.pos ? e : q;
+      if (!names && !/^[\p{L}_][\p{L}\p{N}_$#]*$/u.test(name)) throw new SqlError(`表达式 ${name} 没有列名`, at.pos, at.end, '给它起个别名，例如 COUNT(*) AS cnt。', 'ORA-00998');
+      if (s.type === 'NULL') throw new SqlError(`${name} 列只有 NULL，无法判断类型`, at.pos, at.end, '写成 CAST(NULL AS VARCHAR2(20)) 这样的形式。', 'ORA-01723');
+      return columnFrom(plan, i, name, (n) => this.tables.get((n.op === 'INDEX_SCAN' ? this.indexes.get(n.obj!)?.table : n.op === 'TABLE_FULL' || n.op === 'TABLE_ROWID' ? n.obj : undefined) ?? '')?.columns);
+    });
+    const dup = cols.find((c, i) => cols.findIndex((x) => x.name === c.name) < i);
+    if (dup) throw new SqlError(`列名 ${dup.name} 重复`, q.pos, q.end, '给其中一列起个别名。', 'ORA-00957');
+    const t = this.createTable(stmt.name, cols);
+    let id = 1;
+    const shift = (n: PlanNode): PlanNode => ({ ...n, id: id++, children: n.children.map(shift), subs: n.subs?.map((s) => ({ id: s.id, plan: shift(s.plan) })) });
+    const from = { ...shift(plan), label: 'SELECT', cn: '数据来源' };
+    const top = Object.assign(root('INSERT', 'LOAD AS SELECT', '建表并写入', t.name), { children: [from], rows: plan.rows, cost: plan.cost });
+    res.plan = top;
+    res.opt = opt;
+    this.snapshotPlan(res, top, pool, t.name);
+    const ctx = this.ctx(pool, top);
+    try {
+      this.record(res, insertRows(0, t, [], ctx, { plan: from, pos: q.pos, end: q.end, map: (r) => r }), ctx, false);
+    } catch (e) { this.dropTable(t); throw e; }
+    this.analyze(t.name); // 建表时顺带收集统计信息，12c 起 Oracle 也这么做
+    res.message = `表 ${t.name} 已创建，写入 ${res.affected} 行`;
+  }
+  private dropTable(t: Table) {
+    for (const n of this.indexNames(t.name)) this.dropIndex(n);
+    this.pool.discard(t.pages.map((p) => p.id));
+    for (const p of t.pages) this.heap.delete(p.id);
+    this.tables.delete(t.name);
   }
 
   private indexNames(table: string) { return [...this.indexes.values()].filter((x) => x.table === table).map((x) => x.name); }

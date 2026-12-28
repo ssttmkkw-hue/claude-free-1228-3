@@ -1,6 +1,6 @@
 import { AGGS, exprText, mapExpr, type Expr } from './ast';
-import { isDate } from './parser';
-import { cleanNumber, cmpValue, parseNum, SqlError, suggest, today, type Column, type ExprType, type Row, type Value } from './types';
+import { charToDate, dateToChar, fromDay, isDate, numToChar, roundDate, roundNum, sqlRegex, toDay, truncDate, weekday } from './format';
+import { cleanNumber, cmpValue, parseNum, SqlError, suggest, today, typeText, type Column, type ExprType, type Row, type Value } from './types';
 
 /** 一行里的一个槽位。key 是表达式指纹（如 O.AMOUNT 或 COUNT(*)），编译时按它定位。 */
 export interface Slot { key: string; name: string; type: ExprType }
@@ -24,23 +24,28 @@ export interface BindEnv {
 
 const FUNCS: Record<string, { n: [number, number]; ret: ExprType | 'ARG' }> = {
   UPPER: { n: [1, 1], ret: 'VARCHAR2' }, LOWER: { n: [1, 1], ret: 'VARCHAR2' }, TRIM: { n: [1, 1], ret: 'VARCHAR2' },
-  LENGTH: { n: [1, 1], ret: 'NUMBER' }, SUBSTR: { n: [2, 3], ret: 'VARCHAR2' }, INSTR: { n: [2, 2], ret: 'NUMBER' },
+  LENGTH: { n: [1, 1], ret: 'NUMBER' }, SUBSTR: { n: [2, 3], ret: 'VARCHAR2' }, INSTR: { n: [2, 4], ret: 'NUMBER' },
   CONCAT: { n: [2, 2], ret: 'VARCHAR2' }, REPLACE: { n: [3, 3], ret: 'VARCHAR2' }, LPAD: { n: [2, 3], ret: 'VARCHAR2' }, RPAD: { n: [2, 3], ret: 'VARCHAR2' },
   LTRIM: { n: [1, 2], ret: 'VARCHAR2' }, RTRIM: { n: [1, 2], ret: 'VARCHAR2' }, INITCAP: { n: [1, 1], ret: 'VARCHAR2' },
-  ROUND: { n: [1, 2], ret: 'NUMBER' }, TRUNC: { n: [1, 2], ret: 'ARG' }, CEIL: { n: [1, 1], ret: 'NUMBER' }, FLOOR: { n: [1, 1], ret: 'NUMBER' },
+  TRANSLATE: { n: [3, 3], ret: 'VARCHAR2' }, ASCII: { n: [1, 1], ret: 'NUMBER' }, CHR: { n: [1, 1], ret: 'VARCHAR2' }, CAST: { n: [1, 1], ret: 'ARG' },
+  REGEXP_LIKE: { n: [2, 3], ret: 'BOOL' }, REGEXP_SUBSTR: { n: [2, 5], ret: 'VARCHAR2' }, REGEXP_REPLACE: { n: [2, 6], ret: 'VARCHAR2' }, REGEXP_COUNT: { n: [2, 4], ret: 'NUMBER' },
+  ROUND: { n: [1, 2], ret: 'ARG' }, TRUNC: { n: [1, 2], ret: 'ARG' }, CEIL: { n: [1, 1], ret: 'NUMBER' }, FLOOR: { n: [1, 1], ret: 'NUMBER' },
   ABS: { n: [1, 1], ret: 'NUMBER' }, MOD: { n: [2, 2], ret: 'NUMBER' }, SIGN: { n: [1, 1], ret: 'NUMBER' },
   POWER: { n: [2, 2], ret: 'NUMBER' }, SQRT: { n: [1, 1], ret: 'NUMBER' }, NVL2: { n: [3, 3], ret: 'ARG' }, DECODE: { n: [3, 200], ret: 'ARG' }, LAST_DAY: { n: [1, 1], ret: 'DATE' },
   NVL: { n: [2, 2], ret: 'ARG' }, COALESCE: { n: [2, 20], ret: 'ARG' }, NULLIF: { n: [2, 2], ret: 'ARG' },
   GREATEST: { n: [1, 20], ret: 'ARG' }, LEAST: { n: [1, 20], ret: 'ARG' },
-  TO_CHAR: { n: [1, 2], ret: 'VARCHAR2' }, TO_NUMBER: { n: [1, 1], ret: 'NUMBER' }, TO_DATE: { n: [1, 2], ret: 'DATE' },
-  EXTRACT: { n: [2, 2], ret: 'NUMBER' }, ADD_MONTHS: { n: [2, 2], ret: 'DATE' }, MONTHS_BETWEEN: { n: [2, 2], ret: 'NUMBER' },
+  TO_CHAR: { n: [1, 2], ret: 'VARCHAR2' }, TO_NUMBER: { n: [1, 2], ret: 'NUMBER' }, TO_DATE: { n: [1, 2], ret: 'DATE' },
+  EXTRACT: { n: [2, 2], ret: 'NUMBER' }, ADD_MONTHS: { n: [2, 2], ret: 'DATE' }, MONTHS_BETWEEN: { n: [2, 2], ret: 'NUMBER' }, NEXT_DAY: { n: [2, 2], ret: 'DATE' },
   COUNT: { n: [1, 1], ret: 'NUMBER' }, SUM: { n: [1, 1], ret: 'NUMBER' }, AVG: { n: [1, 1], ret: 'NUMBER' },
   MIN: { n: [1, 1], ret: 'ARG' }, MAX: { n: [1, 1], ret: 'ARG' }, LISTAGG: { n: [1, 2], ret: 'VARCHAR2' },
+  STDDEV: { n: [1, 1], ret: 'NUMBER' }, VARIANCE: { n: [1, 1], ret: 'NUMBER' }, MEDIAN: { n: [1, 1], ret: 'NUMBER' }, GROUPING: { n: [1, 1], ret: 'NUMBER' }, GROUPING_ID: { n: [1, 10], ret: 'NUMBER' },
   SYS_CONNECT_BY_PATH: { n: [2, 2], ret: 'VARCHAR2' }, CONNECT_BY_ROOT: { n: [1, 1], ret: 'ARG' },
   ROW_NUMBER: { n: [0, 0], ret: 'NUMBER' }, RANK: { n: [0, 0], ret: 'NUMBER' }, DENSE_RANK: { n: [0, 0], ret: 'NUMBER' }, NTILE: { n: [1, 1], ret: 'NUMBER' },
   LAG: { n: [1, 3], ret: 'ARG' }, LEAD: { n: [1, 3], ret: 'ARG' }, FIRST_VALUE: { n: [1, 1], ret: 'ARG' }, LAST_VALUE: { n: [1, 1], ret: 'ARG' },
 };
 const WINDOW_ONLY = new Set(['ROW_NUMBER', 'RANK', 'DENSE_RANK', 'NTILE', 'LAG', 'LEAD', 'FIRST_VALUE', 'LAST_VALUE']);
+/** 只在分组查询里有意义：某一列在当前这行是不是被汇总掉了 */
+export const GROUPING_FUNCS = new Set(['GROUPING', 'GROUPING_ID']);
 /** 层次查询的伪列与专用函数，由 CONNECT BY 算子逐行算好 */
 export const HIER_COLS = new Set(['LEVEL', 'CONNECT_BY_ISLEAF', 'CONNECT_BY_ISCYCLE']);
 export const HIER_FUNCS = new Set(['SYS_CONNECT_BY_PATH', 'CONNECT_BY_ROOT']);
@@ -173,8 +178,22 @@ export function bind(root: Expr, scope: Scope, env: BindEnv = {}): Expr {
         if (e.id !== undefined) return e;
         if (!env.sub) throw err(e, '这里不能使用子查询', '把它挪到 WHERE、SELECT 列表或 FROM 里。', 'ORA-22818');
         const s = env.sub(e);
-        if (e.kind !== 'exists' && s.types.length !== 1) throw err(e, `子查询应当只返回 1 列，这里返回了 ${s.types.length} 列`, '', s.types.length ? 'ORA-00913' : 'ORA-00936');
+        if (e.pick && s.types.length !== e.pick.of) throw err(e, `左边有 ${e.pick.of} 列，子查询返回了 ${s.types.length} 列`, '两边的列数要一致，按顺序逐列赋值。', s.types.length < e.pick.of ? 'ORA-00947' : 'ORA-00913');
+        if (e.kind !== 'exists' && !e.xs && !e.pick && s.types.length !== 1) throw err(e, `子查询应当只返回 1 列，这里返回了 ${s.types.length} 列`, '', s.types.length ? 'ORA-00913' : 'ORA-00936');
         let x = e.x;
+        if (e.xs) {
+          const { xs } = e;
+          if (xs.length !== s.types.length) throw err(e, `左边有 ${xs.length} 列，子查询返回了 ${s.types.length} 列`, '两边的列数要一致，按顺序逐列比较。', s.types.length < xs.length ? 'ORA-00947' : 'ORA-00913');
+          return {
+            ...e, id: s.id, refs: s.refs, type: 'BOOL', xs: xs.map((v, i) => {
+              wantVal(v);
+              const probe: Expr = { k: 'col', name: '子查询列', type: s.types[i], pos: e.pos, end: e.end };
+              const [a, b] = coerce(v, probe);
+              if (b !== probe) throw err(v, `第 ${i + 1} 列是${CN[v.type!]}，和子查询返回的${CN[s.types[i]]}类型不同`, '在子查询里用 TO_NUMBER 或 TO_CHAR 转成同一种类型。', 'ORA-00932');
+              return a;
+            }),
+          };
+        }
         if (x) {
           wantVal(x);
           // 用一个同类型的占位列来推导隐式转换规则
@@ -183,7 +202,7 @@ export function bind(root: Expr, scope: Scope, env: BindEnv = {}): Expr {
           if (b !== probe) throw err(e, `${CN[x.type!]}和子查询返回的${CN[s.types[0]]}类型不同`, '在子查询里用 TO_NUMBER 或 TO_CHAR 转成同一种类型。', 'ORA-00932');
           x = a;
         }
-        return { ...e, x, id: s.id, refs: s.refs, type: e.kind === 'scalar' ? s.types[0] : 'BOOL' };
+        return { ...e, x, id: s.id, refs: s.refs, type: e.kind === 'scalar' ? s.types[e.pick?.at ?? 0] : 'BOOL' };
       }
       case 'fn': {
         const f = FUNCS[e.name];
@@ -194,6 +213,11 @@ export function bind(root: Expr, scope: Scope, env: BindEnv = {}): Expr {
         if (!e.star && (e.args.length < f.n[0] || e.args.length > f.n[1]))
           throw err(e, `函数 ${e.name} 需要 ${f.n[0] === f.n[1] ? f.n[0] : `${f.n[0]}~${f.n[1]}`} 个参数，这里给了 ${e.args.length} 个`, '', e.args.length < f.n[0] ? 'ORA-00938' : 'ORA-00939');
         e.args.forEach(wantVal);
+        if (e.cast) {
+          const { type } = e.cast, from = e.args[0].type;
+          if ((from === 'DATE' && type === 'NUMBER') || (from === 'NUMBER' && type === 'DATE')) throw err(e, `${CN[from]}不能转换成${CN[type]}`, '先用 TO_CHAR 转成字符串。', 'ORA-00932');
+          return { ...e, type };
+        }
         if (WINDOW_ONLY.has(e.name) && !e.over) throw err(e, `${e.name} 是窗口函数，后面要跟 OVER (…)`, `例如 ${e.name}(${e.args.length ? '列' : ''}) OVER (PARTITION BY 部门 ORDER BY 工资 DESC)。`, 'ORA-30484');
         if (e.over) {
           if (!WINDOW_ONLY.has(e.name) && !AGGS.has(e.name)) throw err(e, `${e.name} 不能当窗口函数用`, '', 'ORA-00923');
@@ -207,13 +231,15 @@ export function bind(root: Expr, scope: Scope, env: BindEnv = {}): Expr {
         e.within?.forEach((o) => wantVal(o.e));
         const a0 = e.args[0];
         let args = e.args;
-        if (['SUM', 'AVG', 'ROUND', 'CEIL', 'FLOOR', 'ABS', 'SIGN', 'MOD', 'POWER', 'SQRT'].includes(e.name)) {
+        if (e.name === 'ROUND' && a0.type === 'DATE') return { ...e, type: 'DATE' };
+        if (['SUM', 'AVG', 'STDDEV', 'VARIANCE', 'MEDIAN', 'ROUND', 'CEIL', 'FLOOR', 'ABS', 'SIGN', 'MOD', 'POWER', 'SQRT'].includes(e.name)) {
           const bad = e.args.find((x) => x.type === 'DATE');
           if (bad) throw err(bad, `${e.name} 不能用在日期上`, '', 'ORA-00932');
           args = args.map((x) => (x.type === 'VARCHAR2' ? conv(x, 'TO_NUMBER', 'NUMBER') : x));
         }
+        if (e.name === 'ROUND') return { ...e, args, type: 'NUMBER' };
         if (['TRUNC'].includes(e.name) && a0.type === 'VARCHAR2') args = [conv(a0, 'TO_NUMBER', 'NUMBER'), ...args.slice(1)];
-        if (['ADD_MONTHS', 'EXTRACT', 'MONTHS_BETWEEN', 'LAST_DAY'].includes(e.name)) {
+        if (['ADD_MONTHS', 'EXTRACT', 'MONTHS_BETWEEN', 'LAST_DAY', 'NEXT_DAY'].includes(e.name)) {
           const d = e.name === 'EXTRACT' ? e.args[1] : a0;
           if (d.type === 'NUMBER') throw err(d, `${e.name} 需要日期`, '', 'ORA-00932');
         }
@@ -251,14 +277,6 @@ export interface RunEnv {
   outer?: { row: Row; schema: Slot[] };
   runSub?: (id: number, outer: { row: Row; schema: Slot[] }, limit: number) => Row[];
 }
-const DAY = 86400000;
-const toDay = (s: string) => Date.parse(s + 'T00:00:00Z') / DAY;
-/** 天数转日期；超出四位数年份时报错，否则会得到 RangeError 或 '+012345-…' 这样的怪值。 */
-const fromDay = (n: number): string => {
-  const d = new Date(n * DAY), y = d.getUTCFullYear();
-  if (!(y >= 1 && y <= 9999)) throw new SqlError('日期超出范围，年份要在 1 到 9999 之间', 0, 1, '检查加减的天数或月数是不是写大了。', 'ORA-01841');
-  return d.toISOString().slice(0, 10);
-};
 export const str = (v: Value) => (v === null ? '' : String(v));
 
 /** 把 LIKE 模式拆成一个个记号：'%'、'_' 是通配符，其余是原样匹配的字符。 */
@@ -292,34 +310,65 @@ function addMonths(d: string, n: number): string {
   const yy = Math.floor(t / 12), mm = t % 12;
   // Oracle 规则：月末加月仍是月末
   const nd = day === last(y, m - 1) ? last(yy, mm) : Math.min(day, last(yy, mm));
-  return fromDay(Date.UTC(yy, mm, nd) / DAY);
+  return fromDay(Date.UTC(yy, mm, nd) / 864e5);
 }
 
-function toChar(v: Value, fmt: string, isDateArg: boolean): Value {
+type Cmp = (a: string | number, b: string | number) => boolean;
+const COMPARE: Record<string, Cmp> = { '=': (a, b) => a === b, '<>': (a, b) => a !== b, '<': (a, b) => a < b, '>': (a, b) => a > b, '<=': (a, b) => a <= b, '>=': (a, b) => a >= b };
+const compare = (op: string): Cmp => COMPARE[op];
+
+/** LPAD / RPAD：补到 n 个字符；n 不够长就截断，不是正数则为空。 */
+function pad(s: string, n: number, p: string, left: boolean): string {
+  const cs = [...s], room = Math.trunc(n) - cs.length;
+  if (n < 1) return '';
+  if (n > 4000) n = 4000;
+  if (room <= 0) return cs.slice(0, Math.trunc(n)).join('');
+  const ps = [...p], fill = Array.from({ length: Math.min(room, 4000) }, (_, i) => ps[i % ps.length]).join('');
+  return left ? fill + s : s + fill;
+}
+/** 从 pos 起找第 nth 次出现；pos 为负时从末尾往前找。返回从 1 开始的位置，找不到为 0。 */
+function instr(s: string, t: string, pos = 1, nth = 1): number {
+  pos = Math.trunc(pos); nth = Math.trunc(nth);
+  if (!pos) return 0;
+  const cs = [...s], ts = [...t], step = pos > 0 ? 1 : -1;
+  for (let i = pos > 0 ? pos - 1 : Math.min(cs.length + pos, cs.length - ts.length); i >= 0 && i + ts.length <= cs.length; i += step)
+    if (ts.every((c, k) => cs[i + k] === c) && --nth === 0) return i + 1;
+  return 0;
+}
+/** CAST 到目标类型；数字按精度四舍五入，字符串按长度截断。 */
+function cast(v: Value, t: NonNullable<(Expr & { k: 'fn' })['cast']>, from: ExprType): Value {
   if (v === null) return null;
-  if (isDateArg) {
-    const [y, m, d] = String(v).split('-');
-    const q = String(Math.ceil(Number(m) / 3));
-    const wd = '日一二三四五六'[new Date(v + 'T00:00:00Z').getUTCDay()];
-    return (fmt || 'YYYY-MM-DD').replace(/"([^"]*)"|YYYY|YY|MM|DD|DAY|DY|Q/gi, (x, lit) => lit ?? ({ YYYY: y, YY: y.slice(2), MM: m, DD: d, DAY: '星期' + wd, DY: wd, Q: q })[x.toUpperCase()]!);
-  }
-  if (!fmt || typeof v !== 'number') return String(v);
-  const body = fmt.toUpperCase().replace(/^FM/, '');
-  const dec = (body.split('.')[1] ?? '').length;
-  let [ip, fp] = Math.abs(v).toFixed(dec).split('.');
-  if (/0/.test(body.split('.')[0])) ip = ip.padStart(body.split('.')[0].replace(/,/g, '').length - body.split('.')[0].replace(/,/g, '').indexOf('0'), '0');
-  if (body.includes(',')) ip = ip.replace(/\B(?=(\d{3})+$)/g, ',');
-  return (v < 0 ? '-' : '') + ip + (fp ? '.' + fp : '');
+  if (t.type === 'DATE') return from === 'DATE' ? v : charToDate(String(v));
+  if (t.type === 'VARCHAR2') return [...String(v)].slice(0, t.size).join('') || null;
+  const n = parseNum(v);
+  if (n === null) throw new SqlError(`“${v}”无法转换成数字`, 0, 1, '', 'ORA-01722');
+  if (t.scale === undefined) return n;
+  const r = roundNum(n, t.scale);
+  if (t.prec !== undefined && Math.abs(r) >= 10 ** (t.prec - t.scale)) throw new SqlError(`${n} 超出了 ${typeText(t)} 的精度`, 0, 1, '', 'ORA-01438');
+  return r;
 }
 
-function trunc(v: Value, a: Value | undefined): Value {
-  if (v === null) return null;
-  if (typeof v === 'number') { const p = 10 ** Number(a ?? 0); return cleanNumber(Math.trunc(cleanNumber(v * p)) / p); }
-  const f = String(a ?? 'DD').toUpperCase();
-  if (f.startsWith('Y')) return v.slice(0, 4) + '-01-01';
-  if (f === 'Q') return `${v.slice(0, 5)}${String(Math.floor((Number(v.slice(5, 7)) - 1) / 3) * 3 + 1).padStart(2, '0')}-01`;
-  if (f.startsWith('MM') || f.startsWith('MON')) return v.slice(0, 8) + '01';
-  return v;
+/** 四个正则函数。模式通常是常量，编译一次反复用。 */
+function regexFn(e: Expr & { k: 'fn' }, a: Fn[], here: <A extends any[]>(f: (...v: A) => Value) => (...v: A) => Value): Fn {
+  let key = '', re = /^/;
+  const rx = (p: Value, flags: Value | undefined) => { const k = `${flags ?? ''}/${p}`; if (k !== key) { re = sqlRegex(String(p), String(flags ?? ''), true); key = k; } re.lastIndex = 0; return re; };
+  const nn = (s: string) => (s === '' ? null : s);
+  const rep = e.name === 'REGEXP_REPLACE', fi = { REGEXP_LIKE: 2, REGEXP_SUBSTR: 4, REGEXP_REPLACE: 5, REGEXP_COUNT: 3 }[e.name]!;
+  const run = here((vs: Value[]): any => {
+    const [s0, p] = vs;
+    if (s0 === null || p === null) return rep ? s0 : null;
+    if (vs.some((v, i) => v === null && !(rep && i === 2))) return null;
+    const s = String(s0), r = rx(p, vs[fi]);
+    if (e.name === 'REGEXP_LIKE') return r.test(s) as any;
+    const from = Math.max(1, Number(vs[rep ? 3 : 2] ?? 1)) - 1, head = s.slice(0, from), tail = s.slice(from);
+    if (e.name === 'REGEXP_COUNT') return [...tail.matchAll(r)].length;
+    if (!rep) return nn([...tail.matchAll(r)][Number(vs[3] ?? 1) - 1]?.[0] ?? '');
+    const nth = Number(vs[4] ?? 0), to = String(vs[2] ?? '');
+    let k = 0;
+    // 替换串里用 \1 引用分组；回调参数里，分组之后紧跟着匹配位置（数字）
+    return nn(head + tail.replace(r, (m, ...g) => (nth && ++k !== nth ? m : to.replace(/\\(\d)/g, (_, d) => (d === '0' ? m : d <= g.findIndex((x) => typeof x === 'number') ? g[d - 1] ?? '' : '')))));
+  });
+  return (w) => run(a.map((f) => f(w) as Value));
 }
 
 /**
@@ -363,19 +412,8 @@ export function compile(e: Expr, schema: Slot[], env: RunEnv = {}): Fn {
           };
         }
       }
-      const op = e.op;
-      return (w) => {
-        const a = l(w), b = r(w);
-        if (a === null || b === null) return null;
-        switch (op) {
-          case '=': return a === b;
-          case '<>': return a !== b;
-          case '<': return a < b;
-          case '>': return a > b;
-          case '<=': return a <= b;
-          default: return a >= b;
-        }
-      };
+      const test = compare(e.op);
+      return (w) => { const a = l(w), b = r(w); return a === null || b === null ? null : test(a, b); };
     }
     case 'un': {
       const f = c(e.e);
@@ -416,10 +454,12 @@ export function compile(e: Expr, schema: Slot[], env: RunEnv = {}): Fn {
       return (w) => { for (const [k, v] of ws) if (k(w) === true) return v(w); return els(w); };
     }
     case 'sub': {
-      const x = e.x && c(e.x);
+      const xs = (e.xs ?? (e.x ? [e.x] : [])).map(c), x = xs[0];
       const refs = e.refs!.map(c); // 顺带检查：分组之后，相关列必须仍然可用
       // 同样的外层取值不必重复执行，Oracle 的 FILTER 也有这样的缓存
       const cache = new Map<string, { rows: Row[]; set?: Set<Value>; hasNull?: boolean }>();
+      const test = compare(e.op ?? '=');
+      const tuple = (v: Row) => JSON.stringify(v);
       const { kind, not, id } = e;
       return (w) => {
         const key = JSON.stringify(refs.map((f) => f(w)));
@@ -427,15 +467,36 @@ export function compile(e: Expr, schema: Slot[], env: RunEnv = {}): Fn {
         if (!hit) {
           const o = env.outer;
           hit = { rows: env.runSub!(id!, { row: o ? [...w, ...o.row] : w, schema: o ? [...schema, ...o.schema] : schema }, kind === 'exists' ? 1 : kind === 'scalar' ? 2 : Infinity) };
-          if (kind === 'in') { hit.set = new Set(hit.rows.map((r) => r[0])); hit.hasNull = hit.set.delete(null); }
+          if (e.xs) { hit.set = new Set(hit.rows.map(tuple)); hit.hasNull = hit.rows.some((r) => r.includes(null)); }
+          else if (kind === 'in') { hit.set = new Set(hit.rows.map((r) => r[0])); hit.hasNull = hit.set.delete(null); }
           if (cache.size < 5000) cache.set(key, hit);
         }
         if (kind === 'exists') return hit.rows.length > 0 !== not;
         if (kind === 'scalar') {
           if (hit.rows.length > 1) throw err(e, '子查询返回了多行，这里只能接受一行', '加上更严格的条件，或用 MAX、MIN 聚合成一行；如果本意是“属于其中之一”，请改用 IN。', 'ORA-01427');
-          return hit.rows.length ? hit.rows[0][0] : null;
+          return hit.rows.length ? hit.rows[0][e.pick?.at ?? 0] : null;
         }
-        const v = x!(w) as Value;
+        if (e.xs) {
+          const v = xs.map((f) => f(w) as Value);
+          if (!hit.hasNull && !v.includes(null)) return hit.set!.has(tuple(v)) !== not;
+          // 有 NULL 参与：逐行比较，只要有一列确定不等，这一行就确定不匹配
+          let unknown = false;
+          for (const r of hit.rows) {
+            if (r.some((y, i) => y !== null && v[i] !== null && y !== v[i])) continue;
+            if (r.includes(null) || v.includes(null)) unknown = true; else return !not;
+          }
+          return unknown ? null : not;
+        }
+        const v = x(w) as Value;
+        if (kind === 'any' || kind === 'all') {
+          // 空集：ANY 为假，ALL 为真；NULL 只有在结果还没定下来时才起作用
+          let unknown = false;
+          for (const [y] of hit.rows) {
+            if (v === null || y === null) unknown = true;
+            else if (test(v, y) === (kind === 'any')) return kind === 'any';
+          }
+          return unknown ? null : kind === 'all';
+        }
         if (!hit.set!.size && !hit.hasNull) return not;
         if (v === null) return null;
         if (hit.set!.has(v)) return !not;
@@ -444,6 +505,7 @@ export function compile(e: Expr, schema: Slot[], env: RunEnv = {}): Fn {
     }
     case 'fn': {
       if (e.over) throw err(e, `窗口函数 ${e.name} 只能写在 SELECT 列表或 ORDER BY 里`, '要按它的结果过滤，先放进子查询：SELECT * FROM (SELECT …, ROW_NUMBER() OVER (…) rn FROM …) WHERE rn = 1。', 'ORA-30483');
+      if (GROUPING_FUNCS.has(e.name)) throw err(e, `${e.name} 只能用在分组查询里`, '参数要是 GROUP BY 里的列，一般和 ROLLUP、CUBE 配合使用。', 'ORA-00979');
       if (AGGS.has(e.name)) throw err(e, `这里不能使用聚合函数 ${e.name}`, 'WHERE 在分组之前执行；对分组结果的过滤要写在 HAVING 里。', 'ORA-00934');
       const a = e.args.map(c);
       const strict = (f: (...v: any[]) => Value): Fn => (w) => {
@@ -451,6 +513,11 @@ export function compile(e: Expr, schema: Slot[], env: RunEnv = {}): Fn {
         for (const g of a) { const v = g(w); if (v === null) return null; vs.push(v); }
         return f(...vs);
       };
+      /** 格式化函数抛出的错误不知道自己在 SQL 的哪里，在这里补上位置 */
+      const here = <A extends any[]>(f: (...v: A) => Value) => (...v: A): Value => {
+        try { return f(...v); } catch (x) { if (x instanceof SqlError && x.pos === 0 && x.end <= 1) { x.pos = e.pos; x.end = e.end; } throw x; }
+      };
+      const isD = e.args[0]?.type === 'DATE';
       const nn = (s: string) => (s === '' ? null : s);
       switch (e.name) {
         case 'UPPER': return strict((s) => str(s).toUpperCase());
@@ -462,11 +529,11 @@ export function compile(e: Expr, schema: Slot[], env: RunEnv = {}): Fn {
           const st = p > 0 ? p - 1 : p < 0 ? ch.length + p : 0;
           return st < 0 ? null : nn(ch.slice(st, n === undefined ? undefined : st + Math.max(0, n)).join(''));
         });
-        case 'INSTR': return strict((s, t) => str(s).indexOf(str(t)) + 1);
+        case 'INSTR': return strict((s, t, p, n) => instr(str(s), str(t), p, n));
         case 'CONCAT': return (w) => nn(str(a[0](w)) + str(a[1](w)));
         case 'REPLACE': return (w) => { const s = a[0](w), f = a[1](w); return s === null ? null : f === null ? s : nn(str(s).split(str(f)).join(str(a[2](w)))); };
-        case 'LPAD': return strict((s, n, p) => nn(str(s).slice(0, n).padStart(n, p ?? ' ')));
-        case 'RPAD': return strict((s, n, p) => nn(str(s).slice(0, n).padEnd(n, p ?? ' ')));
+        case 'LPAD': return strict((s, n, p) => nn(pad(str(s), n, str(p ?? ' '), true)));
+        case 'RPAD': return strict((s, n, p) => nn(pad(str(s), n, str(p ?? ' '), false)));
         case 'LTRIM': case 'RTRIM': return strict((s, set = ' ') => {
           // 第二个参数是「要去掉的字符集合」，不是一个整体的前缀
           const cs = [...str(s)], drop = new Set([...str(set)]);
@@ -488,9 +555,9 @@ export function compile(e: Expr, schema: Slot[], env: RunEnv = {}): Fn {
           for (; i + 1 < a.length; i += 2) if (a[i](w) === x) return a[i + 1](w);
           return i < a.length ? a[i](w) : null;
         };
-        case 'LAST_DAY': return strict((d) => { const [y, m] = d.split('-').map(Number); return fromDay(Date.UTC(y, m, 0) / DAY); });
-        case 'ROUND': return strict((n, d = 0) => { const p = 10 ** d; return cleanNumber((Math.sign(n) * Math.round(cleanNumber(Math.abs(n) * p))) / p) || 0; });
-        case 'TRUNC': return strict(trunc);
+        case 'LAST_DAY': return strict((d) => { const [y, m] = d.split('-').map(Number); return fromDay(Date.UTC(y, m, 0) / 864e5); });
+        case 'ROUND': return strict(here((v, d) => (isD ? roundDate(v, d) : roundNum(v, d ?? 0))));
+        case 'TRUNC': return strict(here((v, d) => { if (isD) return truncDate(v, d); const p = 10 ** Math.trunc(d ?? 0); return cleanNumber(Math.trunc(cleanNumber(v * p)) / p) || 0; }));
         case 'CEIL': return strict((n) => Math.ceil(n));
         case 'FLOOR': return strict((n) => Math.floor(n));
         case 'ABS': return strict((n) => Math.abs(n));
@@ -500,19 +567,24 @@ export function compile(e: Expr, schema: Slot[], env: RunEnv = {}): Fn {
         case 'NULLIF': return (w) => { const x = a[0](w); return x === a[1](w) ? null : x; };
         case 'GREATEST': return strict((...v) => v.reduce((x, y) => (cmpValue(x, y) >= 0 ? x : y)));
         case 'LEAST': return strict((...v) => v.reduce((x, y) => (cmpValue(x, y) <= 0 ? x : y)));
-        case 'TO_CHAR': { const d = e.args[0].type === 'DATE'; return strict((v, f) => toChar(v, f ?? '', d)); }
-        case 'TO_NUMBER': return strict((v) => {
-          const n = parseNum(v);
+        case 'TO_CHAR': return strict(here((v, f) => nn(isD ? dateToChar(v, f) : f === undefined || typeof v !== 'number' ? String(v) : numToChar(v, String(f)))));
+        case 'TO_NUMBER': return strict((v, f) => {
+          // 给了格式时，允许千分位和货币符号
+          const n = parseNum(f === undefined ? v : str(v).replace(/[,$¥]/g, ''));
           if (n === null) throw err(e, `“${v}”无法转换成数字`, e.implicit ? '这里发生了隐式转换：字符串列在和数字比较。给数字加上单引号即可。' : '', 'ORA-01722');
           return n;
         });
-        case 'TO_DATE': return strict((v) => {
-          let s = str(v).replace(/[/.]/g, '-');
-          if (/^\d{8}$/.test(s)) s = `${s.slice(0, 4)}-${s.slice(4, 6)}-${s.slice(6)}`;
-          if (/^\d{4}-\d{2}$/.test(s)) s += '-01';
-          if (!isDate(s)) throw err(e, `“${v}”无法转换成日期`, '支持 2024-01-31、2024/01/31、20240131。', 'ORA-01861');
-          return s;
-        });
+        case 'TO_DATE': return isD ? a[0] : strict(here((v, f) => charToDate(str(v), f)));
+        case 'CAST': return (w) => here(cast)(a[0](w), e.cast!, e.args[0].type!);
+        case 'NEXT_DAY': return strict(here((d, day) => {
+          const k = typeof day === 'number' ? day - 1 : /^(星期|周)?[日一二三四五六]$/.test(day) ? '日一二三四五六'.indexOf(day.at(-1)) : ['SUN', 'MON', 'TUE', 'WED', 'THU', 'FRI', 'SAT'].indexOf(str(day).slice(0, 3).toUpperCase());
+          if (!(k >= 0 && k <= 6)) throw new SqlError(`“${day}”不是星期几`, 0, 1, "写成 '星期一'、'MONDAY'，或 1（星期日）到 7（星期六）。", 'ORA-01846');
+          return fromDay(toDay(d) + (((k - weekday(d) + 6) % 7) + 1));
+        }));
+        case 'TRANSLATE': return strict((s, from, to) => { const f = [...str(from)], t = [...str(to)]; return nn([...str(s)].map((c) => { const i = f.indexOf(c); return i < 0 ? c : t[i] ?? ''; }).join('')); });
+        case 'ASCII': return strict((s) => str(s).codePointAt(0)!);
+        case 'CHR': return strict((n) => { if (!(n >= 1 && n <= 0x10ffff)) throw err(e, 'CHR 的参数超出范围', '', 'ORA-01428'); return String.fromCodePoint(Math.trunc(n)); });
+        case 'REGEXP_LIKE': case 'REGEXP_SUBSTR': case 'REGEXP_REPLACE': case 'REGEXP_COUNT': return regexFn(e, a, here);
         case 'EXTRACT': return strict((p, d) => Number(p === 'YEAR' ? d.slice(0, 4) : p === 'MONTH' ? d.slice(5, 7) : d.slice(8, 10)));
         case 'ADD_MONTHS': return strict(addMonths);
         case 'MONTHS_BETWEEN': return strict((x, y) => {

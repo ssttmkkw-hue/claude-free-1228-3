@@ -80,6 +80,11 @@ export function opPanel(el: HTMLElement, res: RunResult, f: Frame, id: number | 
   }
   const m = f.merge.get(n.id);
   if (m) live.push(h('h4', null, '两侧指针'), h('div.merge', null, h('b' + (m.c < 0 ? '.on' : ''), null, clip(m.l, 24)), h('em', null, m.c === 0 ? '= 匹配' : m.c < 0 ? '< 左边前进' : '> 右边前进'), h('b' + (m.c > 0 ? '.on' : ''), null, clip(m.r, 24))));
+  const lv = f.level.get(n.id);
+  if (lv) {
+    const max = Math.max(...lv.rows), from = lv.n - lv.rows.length;
+    live.push(h('h4', null, `已经跑了 ${lv.n} 轮，每轮送进去的行数`), h('div.groups', null, lv.rows.map((v, i) => h('div' + (from + i === lv.n - 1 ? '.on' : ''), null, h('span', null, `第 ${from + i + 1} 轮`), h('i', { style: `width:${(v / max) * 100}%` }), h('em', null, v)))));
+  }
   const s = f.sort.get(n.id);
   if (s) live.push(h('h4', null, s.done ? '排序完成，正在输出' : '正在收集待排序的行'), h('p', null, `排序区里有 ${s.n} 行${n.topN !== undefined ? `，上限 ${n.topN} 行，多出来的立刻丢弃` : ''}。`));
   fill(el,
@@ -87,9 +92,18 @@ export function opPanel(el: HTMLElement, res: RunResult, f: Frame, id: number | 
     h('dl.facts', null, facts.map(([k, v]) => h('div', null, h('dt', null, k), h('dd', null, v)))),
     list('定位条件（access）', n.access), list('过滤条件（filter）', n.filters),
     n.sort ? h('div.pred', null, h('b', null, '排序键'), n.sort.map((x) => h('code', null, exprText(x.e) + (x.desc ? ' DESC' : '')))) : null,
-    n.windows?.length ? list('窗口', n.windows) : null, n.groups?.length ? list('分组键', n.groups) : null, n.aggs?.length ? list('聚合', n.aggs) : null,
+    n.windows?.length ? list('窗口', n.windows) : null, n.groups?.length ? list('分组键', n.groups) : null, n.aggs?.length ? list('聚合', n.aggs) : null, n.merge ? mergeInfo(n) : null,
     n.notes.length ? h('ul.notes', null, n.notes.map((x) => h('li', null, x))) : null, live);
 }
+
+const mergeInfo = (n: PlanNode) => {
+  const { matched, missing } = n.merge!, line = (t: string, ...xs: (string | undefined)[]) => h('div.pred', null, h('b', null, t), xs.map((x) => x && h('code', null, x)));
+  return [
+    matched ? line('匹配上：更新', ...n.items!.map((i) => `${i.name} = ${exprText(i.e)}`), matched.where && `WHERE ${exprText(matched.where)}`) : null,
+    matched?.del ? line('更新后删除', exprText(matched.del)) : null,
+    missing ? line('没匹配上：插入', missing.vals.map(exprText).join(', '), missing.where && `WHERE ${exprText(missing.where)}`) : null,
+  ];
+};
 
 // ---------- 优化器 ----------
 export function optPanel(el: HTMLElement, opt: OptTrace | undefined, onCompare: (hint: string) => void) {
@@ -129,13 +143,13 @@ function exprTree(e: Expr): T {
     case 'like': return { t: '模式', v: e.not ? 'NOT LIKE' : 'LIKE', c: [e.e, e.pat].map(exprTree), at };
     case 'isnull': return { t: '判空', v: e.not ? 'IS NOT NULL' : 'IS NULL', c: [exprTree(e.e)], at };
     case 'case': return { t: '分支', v: 'CASE', c: [...e.whens.map((w): T => ({ t: 'WHEN', c: [exprTree(w.c), exprTree(w.v)] })), ...(e.els ? [{ t: 'ELSE', c: [exprTree(e.els)] }] : [])], at };
-    case 'fn': return { t: '函数', v: e.name + (e.star ? '(*)' : e.distinct ? ' DISTINCT' : ''), c: [...e.args.map(exprTree), ...(e.within ? [{ t: '组内排序', v: 'WITHIN GROUP', c: e.within.map((o): T => ({ t: o.desc ? '降序' : '升序', c: [exprTree(o.e)] })) }] : []), ...(e.over ? [{ t: '窗口', v: 'OVER', c: [...(e.over.partition.length ? [{ t: '分区', v: 'PARTITION BY', c: e.over.partition.map(exprTree) }] : []), ...(e.over.order.length ? [{ t: '排序', v: 'ORDER BY', c: e.over.order.map((o): T => ({ t: o.desc ? '降序' : '升序', c: [exprTree(o.e)] })) }] : [])] }] : [])], at };
-    case 'sub': return { t: '子查询', v: e.kind === 'scalar' ? '取一个值' : (e.not ? 'NOT ' : '') + e.kind.toUpperCase(), c: [...(e.x ? [exprTree(e.x)] : []), selTree(e.q)], at };
+    case 'fn': return { t: '函数', v: e.cast ? `CAST AS ${typeText(e.cast)}` : e.name + (e.star ? '(*)' : e.distinct ? ' DISTINCT' : ''), c: [...e.args.map(exprTree), ...(e.within ? [{ t: '组内排序', v: 'WITHIN GROUP', c: e.within.map((o): T => ({ t: o.desc ? '降序' : '升序', c: [exprTree(o.e)] })) }] : []), ...(e.over ? [{ t: '窗口', v: 'OVER', c: [...(e.over.partition.length ? [{ t: '分区', v: 'PARTITION BY', c: e.over.partition.map(exprTree) }] : []), ...(e.over.order.length ? [{ t: '排序', v: 'ORDER BY', c: e.over.order.map((o): T => ({ t: o.desc ? '降序' : '升序', c: [exprTree(o.e)] })) }] : [])] }] : [])], at };
+    case 'sub': return { t: '子查询', v: e.op ? `${e.op} ${e.kind.toUpperCase()}` : e.kind === 'scalar' ? '取一个值' : (e.not ? 'NOT ' : '') + e.kind.toUpperCase(), c: [...(e.x ? [exprTree(e.x)] : []), ...(e.xs ? [{ t: '多列', c: e.xs.map(exprTree) }] : []), selTree(e.q)], at };
   }
 }
 const tailTree = (q: SelectStmt): T[] => [
   ...(q.orderBy.length ? [{ t: '排序', v: 'ORDER BY', c: q.orderBy.map((o): T => ({ t: o.desc ? '降序' : '升序', c: [exprTree(o.e)] })) }] : []),
-  ...(q.limit !== undefined || q.offset ? [{ t: '限制行数', v: `${q.offset ? `跳过 ${q.offset}，` : ''}取 ${q.limit ?? '全部'}` }] : []),
+  ...(q.limit !== undefined || q.offset ? [{ t: '限制行数', v: `${q.offset ? `跳过 ${q.offset}，` : ''}取 ${q.limit ?? '全部'}${q.ties ? '，含并列' : ''}` }] : []),
 ];
 const withTree = (q: SelectStmt): T[] => (q.ctes ?? []).map((c) => ({ t: 'WITH', v: c.name, c: [selTree(c.q)] }));
 const selTree = (q: SelectStmt): T => (q.set ? { t: '集合运算', v: q.set.op, at: [q.pos, q.end], c: [...withTree(q), selTree(q.set.l), selTree(q.set.r), ...tailTree(q)] } : {
@@ -143,10 +157,10 @@ const selTree = (q: SelectStmt): T => (q.set ? { t: '集合运算', v: q.set.op,
     ...withTree(q),
     ...(q.hints.length ? [{ t: '提示', v: q.hints.map((x) => `${x.name}(${x.args.join(' ')})`).join(' ') }] : []),
     { t: '输出列', c: q.items.map((i) => (i.alias ? { t: '别名', v: i.alias, c: [exprTree(i.e)] } : exprTree(i.e))) },
-    { t: '来源', v: 'FROM', c: q.from.map((f): T => ({ t: JOIN[f.join], v: f.sub ? `内联视图 ${f.alias.startsWith('VW_') ? '' : f.alias}` : f.alias === f.name ? f.name : `${f.name} ${f.alias}`, at: [f.pos, f.end], c: [...(f.sub ? [selTree(f.sub)] : []), ...(f.on ? [{ t: '连接条件', v: 'ON', c: [exprTree(f.on)] }] : []), ...(f.using ? [{ t: '同名列', v: `USING (${f.using.map((c) => c.name).join(', ')})` }] : [])] })) },
+    { t: '来源', v: 'FROM', c: q.from.map((f): T => ({ t: (f.natural ? '自然' : '') + JOIN[f.join], v: f.sub ? `内联视图 ${f.alias.startsWith('VW_') ? '' : f.alias}` : f.alias === f.name ? f.name : `${f.name} ${f.alias}`, at: [f.pos, f.end], c: [...(f.sub ? [selTree(f.sub)] : []), ...(f.on ? [{ t: '连接条件', v: 'ON', c: [exprTree(f.on)] }] : []), ...(f.using ? [{ t: '同名列', v: `USING (${f.using.map((c) => c.name).join(', ')})` }] : [])] })) },
     ...(q.where ? [{ t: '行过滤', v: 'WHERE', c: [exprTree(q.where)] }] : []),
     ...(q.hier ? [{ t: '层次', v: q.hier.nocycle ? 'CONNECT BY NOCYCLE' : 'CONNECT BY', at: [q.hier.pos, q.hier.end] as [number, number], c: [...(q.hier.start ? [{ t: '根', v: 'START WITH', c: [exprTree(q.hier.start)] }] : []), { t: '上下级关系', c: [exprTree(q.hier.connect)] }, ...(q.hier.siblings.length ? [{ t: '同级排序', v: 'ORDER SIBLINGS BY', c: q.hier.siblings.map((o): T => ({ t: o.desc ? '降序' : '升序', c: [exprTree(o.e)] })) }] : [])] }] : []),
-    ...(q.groupBy.length ? [{ t: '分组', v: 'GROUP BY', c: q.groupBy.map(exprTree) }] : []),
+    ...(q.gsets ? [{ t: '多级分组', v: `GROUP BY ${q.gsets.kind}`, c: q.gsets.sets.map((s): T => ({ t: s.length ? '一种分组' : '总计', c: s.map((i) => exprTree(q.groupBy[i])) })) }] : q.groupBy.length ? [{ t: '分组', v: 'GROUP BY', c: q.groupBy.map(exprTree) }] : []),
     ...(q.having ? [{ t: '组过滤', v: 'HAVING', c: [exprTree(q.having)] }] : []),
     ...tailTree(q),
   ],
@@ -156,11 +170,18 @@ function stmtTree(s: Stmt): T {
   const at: [number, number] = [s.pos, s.end];
   switch (s.k) {
     case 'select': return selTree(s);
-    case 'explain': return { t: '只看计划', v: 'EXPLAIN', at, c: [selTree(s.q)] };
+    case 'explain': return { t: '只看计划', v: 'EXPLAIN', at, c: [stmtTree(s.q)] };
+    case 'merge': return {
+      t: '合并', v: `MERGE INTO ${s.into.name}`, at, c: [
+        { t: '来源', v: s.using.sub ? '内联视图' : s.using.name, at: [s.using.pos, s.using.end], c: s.using.sub ? [selTree(s.using.sub)] : [] }, { t: '匹配条件', v: 'ON', c: [exprTree(s.on)] },
+        ...(s.matched ? [{ t: '匹配上', v: 'UPDATE', c: [...s.matched.sets.map((x): T => ({ t: '赋值', v: x.col, c: [exprTree(x.e)] })), ...(s.matched.where ? [{ t: '条件', v: 'WHERE', c: [exprTree(s.matched.where)] }] : []), ...(s.matched.del ? [{ t: '更新后删除', v: 'DELETE WHERE', c: [exprTree(s.matched.del)] }] : [])] }] : []),
+        ...(s.missing ? [{ t: '没匹配上', v: 'INSERT', c: [...(s.missing.cols ? [{ t: '目标列', v: s.missing.cols.map((c) => c.name).join(', ') }] : []), ...s.missing.vals.map(exprTree), ...(s.missing.where ? [{ t: '条件', v: 'WHERE', c: [exprTree(s.missing.where)] }] : [])] }] : []),
+      ],
+    };
     case 'insert': return { t: '插入', v: s.table, at, c: [...(s.cols ? [{ t: '目标列', v: s.cols.map((c) => c.name).join(', ') }] : []), ...(s.q ? [selTree(s.q)] : []), ...s.rows.slice(0, 20).map((r, i): T => ({ t: `第 ${i + 1} 行`, c: r.map(exprTree) }))] };
     case 'delete': return { t: '删除', v: s.from.name, at, c: s.where ? [{ t: '行过滤', v: 'WHERE', c: [exprTree(s.where)] }] : [] };
     case 'update': return { t: '更新', v: s.from.name, at, c: [...s.sets.map((x): T => ({ t: '赋值', v: x.col, c: [exprTree(x.e)] })), ...(s.where ? [{ t: '行过滤', v: 'WHERE', c: [exprTree(s.where)] }] : [])] };
-    case 'createTable': return { t: '建表', v: s.name, at, c: s.cols.map((c): T => ({ t: '列', v: `${c.name} ${typeText(c)}${c.notNull ? ' NOT NULL' : ''}` })) };
+    case 'createTable': return { t: '建表', v: s.name, at, c: s.as ? [{ t: '数据来源', v: 'AS SELECT', c: [selTree(s.as)] }] : [...s.cols.map((c): T => ({ t: '列', v: `${c.name} ${typeText(c)}${c.def ? ` DEFAULT ${exprText(c.def)}` : ''}${c.notNull ? ' NOT NULL' : ''}` })), ...s.checks.map((c): T => ({ t: '检查约束', v: c.name, c: [exprTree(c.e)] }))] };
     case 'createIndex': return { t: s.unique ? '建唯一索引' : '建索引', v: s.name, at, c: [{ t: '表', v: s.table }, { t: '列', v: s.cols.map((c) => c.name).join(', ') }] };
     default: return { t: '命令', v: s.k, at };
   }

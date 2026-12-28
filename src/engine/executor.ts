@@ -1,11 +1,11 @@
-import type { Expr } from './ast';
+import { exprText, type Expr } from './ast';
 import { type Bound, type BtEvent } from './btree';
-import { indexable, keyOf, type Index, type Table } from './catalog';
+import { checksOf, indexable, keyOf, type Index, type Table } from './catalog';
 import { compile, PRIOR, type Fn, type RunEnv, type Slot } from './expr';
 import type { PlanNode } from './plan';
 import { BLOCK_SIZE, BufferPool, fits, makeRid, ridPage, ridSlot, rowBytes, type HeapPage } from './storage';
 import { bucketOf, hashKey, type Ev } from './trace';
-import { isDate } from './parser';
+import { isDate } from './format';
 import { cleanNumber, cmpValue, parseNum, SqlError, typeText, type Column, type Row, type Value } from './types';
 
 export interface ExecCtx extends RunEnv {
@@ -22,6 +22,10 @@ export interface ExecCtx extends RunEnv {
   allocHeap: (t: Table) => HeapPage;
   /** 出错时按相反顺序执行，撤销本语句已做的修改 */
   undo: (() => void)[];
+  /** 递归 WITH：编号 → 上一轮得到的行 */
+  work: Map<number, Row[]>;
+  /** MERGE 各做了多少，用来组织结果消息 */
+  tally: { updated: number; deleted: number; inserted: number };
 }
 
 /** 算子之间传递的东西：数组是一行数据，对象是给动画看的事件。 */
@@ -96,6 +100,9 @@ function impl(n: PlanNode, ctx: ExecCtx, param?: Param): Gen {
     case 'STOPKEY': return stopkey(n, ctx, param);
     case 'SELECT': return project(n, ctx, param);
     case 'DELETE': case 'UPDATE': return modify(n, ctx);
+    case 'MERGE': return merge(n, ctx);
+    case 'RECURSIVE': return recursive(n, ctx, param);
+    case 'PUMP': return pump(n, ctx);
     default: throw new SqlError(`算子 ${n.op} 无法直接执行`);
   }
 }
@@ -330,6 +337,32 @@ function* setHash(n: PlanNode, ctx: ExecCtx, param?: Param): Gen {
   }
 }
 
+/** 递归最多跑多少轮。正常的层级数据远远到不了，到了多半是忘了写终止条件。 */
+const MAX_LEVELS = 20_000;
+/**
+ * 递归 WITH：第一个子节点给出初始的行，第二个反复执行，每次只看上一轮新得到的行。
+ * 每一轮的结果完全由上一轮决定，所以某一轮的行若和从前某一轮完全相同，就必然永远循环下去。
+ */
+function* recursive(n: PlanNode, ctx: ExecCtx, param?: Param): Gen {
+  const [A, R] = n.children;
+  let last: Row[] = [];
+  for (const x of exec(A, ctx, param)) { if (isRow(x)) last.push(x); yield x; }
+  let mark = '', markAt = 0;
+  for (let i = 1; last.length; i++) {
+    // Brent 判圈：只记住第 1、2、4、8…轮，周期再长也能发现，而内存只占一份
+    const sig = last.map((r) => JSON.stringify(r)).sort().join('\n');
+    if (sig === mark) throw new SqlError(`递归查询陷入了循环：第 ${i} 轮得到的行和第 ${markAt} 轮完全一样`, 0, 1, '数据里可能有环。可以加一列记录层数，在 WHERE 里限制最多几层；也可以记录走过的路径，跳过已经在路径里的行。', 'ORA-32044');
+    if ((i & (i - 1)) === 0) { mark = sig; markAt = i; }
+    if (i > MAX_LEVELS) throw new SqlError(`递归已经跑了 ${MAX_LEVELS} 轮还没有结束，已中止`, 0, 1, '检查递归查询的 WHERE：要有一个条件，让它总有一轮不再产生新行。', 'ORA-01013');
+    yield { t: 'level', op: n.id, n: i, rows: last.length };
+    ctx.work.set(n.pump!, last);
+    const next: Row[] = [];
+    for (const x of exec(R, ctx, param)) { if (isRow(x)) next.push(x); yield x; }
+    last = next;
+  }
+}
+function* pump(n: PlanNode, ctx: ExecCtx): Gen { for (const r of ctx.work.get(n.pump!) ?? []) yield r; }
+
 /** 内联视图：算出内层查询的输出列，再应用外层推给它的条件。 */
 function* view(n: PlanNode, ctx: ExecCtx, param?: Param): Gen {
   const fs = n.items!.map((i) => compile(i.e, n.children[0].schema, ctx));
@@ -477,6 +510,16 @@ function* windowSort(n: PlanNode, ctx: ExecCtx, param?: Param): Gen {
   yield { t: 'sort', op: n.id, n: rows.length, done: true };
   for (const i of first ?? []) yield [...rows[i], ...out[i]];
 }
+/** 需要看到全部取值才能算的聚合。样本方差除以 n − 1；只有一个值时，Oracle 规定为 0。 */
+function spread(name: string, xs: number[]): number | null {
+  const n = xs.length;
+  if (!n) return null;
+  if (name === 'MEDIAN') { const s = [...xs].sort((a, b) => a - b), m = n >> 1; return cleanNumber(n % 2 ? s[m] : (s[m - 1] + s[m]) / 2); }
+  const avg = xs.reduce((a, b) => a + b, 0) / n;
+  const v = n === 1 ? 0 : xs.reduce((a, b) => a + (b - avg) ** 2, 0) / (n - 1);
+  return cleanNumber(name === 'STDDEV' ? Math.sqrt(v) : v);
+}
+const SPREAD = new Set(['STDDEV', 'VARIANCE', 'MEDIAN']);
 function foldAgg(name: string, vals: Value[] | null, count: number, distinct: boolean): Value {
   if (!vals) return Math.max(0, count);
   let xs = vals.filter((v) => v !== null);
@@ -485,6 +528,7 @@ function foldAgg(name: string, vals: Value[] | null, count: number, distinct: bo
   if (!xs.length) return null;
   if (name === 'MIN') return xs.reduce((a, b) => (cmpValue(a, b) <= 0 ? a : b));
   if (name === 'MAX') return xs.reduce((a, b) => (cmpValue(a, b) >= 0 ? a : b));
+  if (SPREAD.has(name)) return spread(name, xs as number[]);
   const sum = (xs as number[]).reduce((a, b) => a + b, 0);
   return cleanNumber(name === 'SUM' ? sum : sum / xs.length);
 }
@@ -530,7 +574,7 @@ function* sort(n: PlanNode, ctx: ExecCtx, param?: Param): Gen {
   for (const e of buf) yield e.row;
 }
 
-interface Acc { list?: { v: string; k: Value[] }[]; n: number; sum: number; min: Value; max: Value; seen?: Set<Value> }
+interface Acc { all?: number[]; list?: { v: string; k: Value[] }[]; n: number; sum: number; min: Value; max: Value; seen?: Set<Value> }
 function* aggregate(n: PlanNode, ctx: ExecCtx, param?: Param): Gen {
   const child = n.children[0];
   const gf = n.groups!.map((g) => compile(g, child.schema, ctx));
@@ -538,30 +582,42 @@ function* aggregate(n: PlanNode, ctx: ExecCtx, param?: Param): Gen {
     if (a.k !== 'fn') throw new SqlError('内部错误：不是聚合函数');
     return { name: a.name, star: !!a.star, distinct: !!a.distinct, f: a.star ? () => 1 : compile(a.args[0], child.schema, ctx), sep: a.args[1] && compile(a.args[1], child.schema, ctx), order: a.within?.map((o) => ({ f: compile(o.e, child.schema, ctx), desc: o.desc, nf: o.nullsFirst ?? o.desc })) ?? [] };
   });
-  const fresh = (): Acc[] => aggs.map((a) => ({ n: 0, sum: 0, min: null, max: null, seen: a.distinct ? new Set() : undefined, list: a.name === 'LISTAGG' ? [] : undefined }));
-  const groups = new Map<string, { key: Row; accs: Acc[]; count: number; sep?: Map<number, string> }>();
-  if (n.op === 'SCALAR_AGG') groups.set('', { key: [], accs: fresh(), count: 0 }); // 没有输入行也要输出一行
+  const fresh = (): Acc[] => aggs.map((a) => ({ n: 0, sum: 0, min: null, max: null, seen: a.distinct ? new Set() : undefined, list: a.name === 'LISTAGG' ? [] : undefined, all: SPREAD.has(a.name) ? [] : undefined }));
+  // ROLLUP / CUBE：一行同时累加到每一种分组；被汇总掉的键换成 NULL
+  const sets = n.gsets ?? [gf.map((_, i) => i)];
+  const keep = sets.map((s) => gf.map((_, i) => s.includes(i)));
+  /** GROUPING(a) 是 0 或 1；GROUPING_ID(a, b) 把它们拼成二进制数 */
+  const flags = keep.map((k) => (n.grouping ?? []).map((g) => (g as Expr & { k: 'fn' }).args.reduce((v, a) => v * 2 + (k[n.groups!.findIndex((x) => exprText(x) === exprText(a))] ? 0 : 1), 0)));
+  const groups = new Map<string, { key: Row; set: number; accs: Acc[]; count: number; sep?: Map<number, string> }>();
+  // 没有输入行时，总计也要输出一行
+  if (n.op === 'SCALAR_AGG' || n.gsets) sets.forEach((s, k) => { if (!s.length) groups.set(`${k}:` + hashKey(gf.map(() => null)), { key: gf.map(() => null), set: k, accs: fresh(), count: 0 }); });
   for (const x of exec(child, ctx, param)) {
     if (!isRow(x)) { yield x; continue; }
-    const key = gf.map((f) => f(x) as Value);
-    const hk = hashKey(key);
-    let g = groups.get(hk);
-    const isNew = !g;
-    if (!g) groups.set(hk, (g = { key, accs: fresh(), count: 0 }));
-    g.count++;
-    aggs.forEach((a, i) => {
-      const v = a.f(x) as Value, c = g.accs[i];
-      if (v === null) return; // 聚合函数忽略 NULL
-      if (c.seen) { if (c.seen.has(v)) return; c.seen.add(v); }
-      c.n++;
-      if (c.list) { c.list.push({ v: String(v), k: a.order.map((o) => o.f(x) as Value) }); if (!g.sep) g.sep = new Map(); if (!g.sep.has(i)) g.sep.set(i, String(a.sep?.(x) ?? '')); return; }
-      if (typeof v === 'number') c.sum += v;
-      if (c.min === null || cmpValue(v, c.min) < 0) c.min = v;
-      if (c.max === null || cmpValue(v, c.max) > 0) c.max = v;
-    });
-    yield { t: 'group', op: n.id, key: key.map((v) => v ?? 'NULL').join(' · ') || '全部行', fresh: isNew, n: g.count };
+    const whole = gf.map((f) => f(x) as Value), input = aggs.map((a) => a.f(x) as Value);
+    for (let k = 0; k < sets.length; k++) {
+      const key = n.gsets ? whole.map((v, i) => (keep[k][i] ? v : null)) : whole;
+      const hk = `${k}:` + hashKey(key);
+      let g = groups.get(hk);
+      const isNew = !g;
+      if (!g) groups.set(hk, (g = { key, set: k, accs: fresh(), count: 0 }));
+      g.count++;
+      aggs.forEach((a, i) => {
+        const v = input[i], c = g.accs[i];
+        if (v === null) return; // 聚合函数忽略 NULL
+        if (c.seen) { if (c.seen.has(v)) return; c.seen.add(v); }
+        c.n++;
+        if (c.list) { c.list.push({ v: String(v), k: a.order.map((o) => o.f(x) as Value) }); if (!g.sep) g.sep = new Map(); if (!g.sep.has(i)) g.sep.set(i, String(a.sep?.(x) ?? '')); return; }
+        if (c.all) { c.all.push(v as number); return; }
+        if (typeof v === 'number') c.sum += v;
+        if (c.min === null || cmpValue(v, c.min) < 0) c.min = v;
+        if (c.max === null || cmpValue(v, c.max) > 0) c.max = v;
+      });
+      yield { t: 'group', op: n.id, key: key.map((v, i) => (keep[k][i] ? v ?? 'NULL' : '∑')).join(' · ') || '全部行', fresh: isNew || g.count === 1, n: g.count };
+    }
   }
-  for (const g of groups.values()) {
+  // 先输出最细的分组，再是各级小计，最后总计
+  const out = n.gsets ? [...groups.values()].sort((a, b) => a.set - b.set) : groups.values();
+  for (const g of out) {
     yield [...g.key, ...aggs.map((a, i): Value => {
       const c = g.accs[i];
       switch (a.name) {
@@ -569,10 +625,11 @@ function* aggregate(n: PlanNode, ctx: ExecCtx, param?: Param): Gen {
         case 'SUM': return c.n ? cleanNumber(c.sum) : null;
         case 'AVG': return c.n ? cleanNumber(c.sum / c.n) : null;
         case 'MIN': return c.min;
+        case 'STDDEV': case 'VARIANCE': case 'MEDIAN': return spread(a.name, c.all!);
         case 'LISTAGG': return c.list!.length ? listAgg(c.list!, a.order, g.sep!.get(i)!) : null;
         default: return c.max;
       }
-    })];
+    }), ...flags[g.set]];
   }
 }
 
@@ -607,13 +664,23 @@ function* distinct(n: PlanNode, ctx: ExecCtx, param?: Param): Gen {
 function* stopkey(n: PlanNode, ctx: ExecCtx, param?: Param): Gen {
   const skip = n.offset ?? 0, limit = n.limit ?? Infinity;
   if (limit <= 0) { yield { t: 'stop', op: n.id, n: 0 }; return; }
-  let i = 0;
+  const tie = n.ties?.map((s) => compile(s.e, n.children[0].schema, ctx));
+  let i = 0, edge: Value[] = [];
   for (const y of exec(n.children[0], ctx, param)) {
     if (!isRow(y)) { yield y; continue; }
     const x = n.numbered ? [...y, i + 1] : y;
     if (i++ < skip) { yield { t: 'skip', op: n.id, row: x }; continue; }
+    if (i > skip + limit) {
+      // WITH TIES：名额已满，只有和最后一行并列的才继续输出
+      if (tie!.some((f, k) => f(y) !== edge[k])) { yield { t: 'stop', op: n.id, n: i - skip - 1 }; return; }
+      yield x;
+      continue;
+    }
     yield x;
-    if (i >= skip + limit) { yield { t: 'stop', op: n.id, n: i - skip }; return; }
+    if (i === skip + limit) {
+      if (!tie) { yield { t: 'stop', op: n.id, n: i - skip }; return; }
+      edge = tie.map((f) => f(y) as Value);
+    }
   }
 }
 
@@ -627,7 +694,7 @@ const drain = (g: Generator<unknown>) => { for (const _ of g) void _; };
 
 /** 逐列校验：非空、类型、长度，并做必要的隐式转换。 */
 export function checkRow(t: Table, row: Row, at: { pos: number; end: number }): Row {
-  return t.columns.map((c: Column, i) => {
+  const out = t.columns.map((c: Column, i) => {
     let v = row[i];
     if (v === null) {
       if (c.notNull) throw new SqlError(`${t.name}.${c.name} 不能为 NULL`, at.pos, at.end, '给这一列提供一个值。', 'ORA-01400');
@@ -652,6 +719,10 @@ export function checkRow(t: Table, row: Row, at: { pos: number; end: number }): 
     }
     return v;
   });
+  // CHECK 只拦截明确为假的行；结果未知（有 NULL）时放行
+  checksOf(t).forEach((f, i) => { if (f(out) === false) throw new SqlError(`违反检查约束 ${t.checks![i].name}：${exprText(t.checks![i].e)}`, at.pos, at.end, '这一行的值不满足建表时定下的条件。', 'ORA-02290'); });
+  if (rowBytes(out) > BLOCK_SIZE - 48) throw new SqlError('这一行太长，放不进一个数据块', at.pos, at.end, `一个数据块只有 ${BLOCK_SIZE} 字节。`);
+  return out;
 }
 
 function* indexInsert(op: number, ix: Index, row: Row, rid: number, ctx: ExecCtx, at: { pos: number; end: number }): Gen {
@@ -688,25 +759,29 @@ export function* insertRows(op: number, t: Table, rows: { row: Row; pos: number;
     rows = got.map((row) => ({ row, pos: src.pos, end: src.end }));
   }
   for (const r of rows) {
-    const row = checkRow(t, r.row, r);
-    const size = rowBytes(row);
-    if (size > BLOCK_SIZE - 48) throw new SqlError('这一行太长，放不进一个数据块', r.pos, r.end, `一个数据块只有 ${BLOCK_SIZE} 字节。`);
-    let p = t.pages[t.pages.length - 1];
-    if (!p || !fits(p, size)) p = ctx.allocHeap(t);
-    const slot = p.rows.length;
-    p.rows.push(row);
-    p.used += size;
-    t.rowCount++;
-    t.modified++;
-    ctx.undo.push(() => { p.rows[slot] = null; p.used -= size; t.rowCount--; t.modified--; });
-    const rid = makeRid(p.id, slot);
-    yield page(ctx, op, p.id, t.name, 'heap', true);
-    yield { t: 'dml', op, table: t.name, rid, action: '插入', row };
-    for (const ix of indexesOf(ctx, t)) yield* indexInsert(op, ix, row, rid, ctx, r);
+    const row = yield* putRow(op, t, r, ctx);
     yield { t: 'row', op, row };
     yield row;
   }
   yield { t: 'close', op };
+}
+/** 写入一行，并维护全部索引。 */
+function* putRow(op: number, t: Table, r: { row: Row; pos: number; end: number }, ctx: ExecCtx): Generator<Item, Row, void> {
+  const row = checkRow(t, r.row, r);
+  const size = rowBytes(row);
+  let p = t.pages[t.pages.length - 1];
+  if (!p || !fits(p, size)) p = ctx.allocHeap(t);
+  const slot = p.rows.length;
+  p.rows.push(row);
+  p.used += size;
+  t.rowCount++;
+  t.modified++;
+  ctx.undo.push(() => { p.rows[slot] = null; p.used -= size; t.rowCount--; t.modified--; });
+  const rid = makeRid(p.id, slot);
+  yield page(ctx, op, p.id, t.name, 'heap', true);
+  yield { t: 'dml', op, table: t.name, rid, action: '插入', row };
+  for (const ix of indexesOf(ctx, t)) yield* indexInsert(op, ix, row, rid, ctx, r);
+  return row;
 }
 
 /** DELETE / UPDATE：先把目标行全部找齐再动手，避免边扫描边修改（万圣节问题）。 */
@@ -725,26 +800,68 @@ function* modify(n: PlanNode, ctx: ExecCtx): Gen {
     for (const s of sets) row[s.at] = s.f(x);
     return { old, rid: x[ridAt] as number, row: n.op === 'UPDATE' ? checkRow(t, row, sets[0].e) : null };
   });
+  yield* change(n.id, t, work, ctx, sets[0]?.e ?? { pos: 0, end: 1 });
+}
+
+/** 改写或删除一批行。row 为空表示删除。 */
+function* change(op: number, t: Table, work: { old: Row; rid: number; row: Row | null }[], ctx: ExecCtx, at: { pos: number; end: number }): Gen {
   const ixs = indexesOf(ctx, t);
   const changed = (ix: Index, w: (typeof work)[0]) => !w.row || keyOf(ix, w.old).some((v, i) => v !== keyOf(ix, w.row!)[i]);
   // 先删旧索引条目，再插入新的：像 id = id + 1 这样的更新才不会误报唯一冲突
   for (const w of work) {
     const p = ctx.pageOf(ridPage(w.rid));
     const slot = ridSlot(w.rid);
-    yield page(ctx, n.id, p.id, t.name, 'heap', true);
+    yield page(ctx, op, p.id, t.name, 'heap', true);
     const delta = (w.row ? rowBytes(w.row) : 0) - rowBytes(w.old);
     p.rows[slot] = w.row;
     p.used += delta;
     t.modified++;
     if (!w.row) t.rowCount--;
     ctx.undo.push(() => { p.rows[slot] = w.old; p.used -= delta; t.modified--; if (!w.row) t.rowCount++; });
-    yield { t: 'dml', op: n.id, table: t.name, rid: w.rid, action: w.row ? '更新' : '删除', row: w.row ?? w.old };
-    for (const ix of ixs) if (changed(ix, w)) yield* indexDelete(n.id, ix, w.old, w.rid, ctx);
+    yield { t: 'dml', op, table: t.name, rid: w.rid, action: w.row ? '更新' : '删除', row: w.row ?? w.old };
+    for (const ix of ixs) if (changed(ix, w)) yield* indexDelete(op, ix, w.old, w.rid, ctx);
     if (!w.row) yield w.old;
   }
-  if (n.op === 'UPDATE')
-    for (const w of work) {
-      for (const ix of ixs) if (changed(ix, w)) yield* indexInsert(n.id, ix, w.row!, w.rid, ctx, sets[0].e);
-      yield w.row!;
+  for (const w of work) {
+    if (!w.row) continue;
+    for (const ix of ixs) if (changed(ix, w)) yield* indexInsert(op, ix, w.row, w.rid, ctx, at);
+    yield w.row;
+  }
+}
+
+/** MERGE：先把连接结果全部取完，决定每一行是更新、删除还是插入，最后统一动手。 */
+function* merge(n: PlanNode, ctx: ExecCtx): Gen {
+  const t = ctx.tables.get(n.obj!)!, child = n.children[0], sch = child.schema, m = n.merge!;
+  const pick = t.columns.map((c) => sch.findIndex((s) => s.key === `${n.alias}.${c.name}`)), ridAt = sch.findIndex((s) => s.key === `${n.alias}.$RID`);
+  const cond = (e: Expr | undefined): Fn => (e ? compile(e, sch, ctx) : () => true);
+  const sets = n.items!.map((i) => ({ at: t.columns.findIndex((c) => c.name === i.name), f: compile(i.e, sch, ctx), e: i.e }));
+  const upd = m.matched && { where: cond(m.matched.where), del: m.matched.del ? compile(m.matched.del, sch, ctx) : () => false };
+  const ins = m.missing && { ...m.missing, where: cond(m.missing.where), fs: m.missing.vals.map((v) => compile(v, sch, ctx)) };
+  const work: { old: Row; rid: number; row: Row | null }[] = [], fresh: { row: Row; pos: number; end: number }[] = [];
+  const seen = new Set<number>();
+  for (const x of exec(child, ctx)) {
+    if (!isRow(x)) { yield x; continue; }
+    const rid = x[ridAt] as number | null;
+    if (rid === null) {
+      if (!ins || ins.where(x) !== true) { yield { t: 'skip', op: n.id, row: x }; continue; }
+      const row: Row = t.columns.map(() => null);
+      ins.cols.forEach((c, k) => (row[c] = ins.fs[k](x) as Value));
+      fresh.push({ row, pos: ins.pos, end: ins.end });
+      continue;
     }
+    if (!upd || upd.where(x) !== true) { yield { t: 'skip', op: n.id, row: x }; continue; }
+    if (seen.has(rid)) throw new SqlError(`${t.name} 的同一行匹配到了多个来源行，不知道该听谁的`, 0, 1, '来源里 ON 用到的列要唯一。先在 USING 的子查询里 GROUP BY 或去重。', 'ORA-30926');
+    seen.add(rid);
+    const old = pick.map((i) => x[i]), raw = [...old];
+    for (const s of sets) raw[s.at] = s.f(x) as Value;
+    const row = checkRow(t, raw, sets[0].e);
+    // DELETE WHERE 看的是更新之后的值
+    const after = [...x];
+    pick.forEach((i, k) => (after[i] = row[k]));
+    const del = upd.del(after) === true;
+    ctx.tally[del ? 'deleted' : 'updated']++;
+    work.push({ old, rid, row: del ? null : row });
+  }
+  yield* change(n.id, t, work, ctx, sets[0]?.e ?? { pos: 0, end: 1 });
+  for (const r of fresh) { yield yield* putRow(n.id, t, r, ctx); ctx.tally.inserted++; }
 }

@@ -43,6 +43,15 @@ export function lex(src: string): Token[] {
       i = e + 2;
       continue;
     }
+    // q'[It's]'：自选定界符，里面的单引号不用写两遍
+    if (/[qQ]/.test(c) && src[i + 1] === "'" && /[^\s']/.test(src[i + 2] ?? ' ')) {
+      const open = src[i + 2], close = ({ '[': ']', '(': ')', '{': '}', '<': '>' } as Record<string, string>)[open] ?? open;
+      const e = src.indexOf(close + "'", i + 3);
+      if (e < 0) throw new SqlError(`q'${open} 开头的字符串没有结束`, i, src.length, `要用 ${close}' 收尾。`, 'ORA-01756');
+      push('str', src.slice(i + 3, e), i, e + 2);
+      i = e + 2;
+      continue;
+    }
     if (isIdStart(c)) {
       const s = i;
       while (i < src.length && isId(src[i])) i++;

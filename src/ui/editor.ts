@@ -9,7 +9,7 @@ import { basicSetup } from 'codemirror';
 import { FUNCTION_NAMES, quoteName, RESERVED, type Database } from '../engine';
 
 /** 不是保留字、但写 SQL 时常要补全的词 */
-const PHRASES = ['CONNECT BY', 'START WITH', 'PRIOR', 'NOCYCLE', 'ORDER SIBLINGS BY', 'LEVEL', 'CONNECT_BY_ISLEAF', 'CONNECT_BY_ISCYCLE', 'ROWNUM', 'USING', 'WITHIN GROUP', 'PARTITION BY', 'OVER', 'PRIMARY KEY', 'TRUNCATE TABLE', 'EXPLAIN PLAN FOR', 'ANALYZE TABLE', 'SYSDATE'];
+const PHRASES = ['CONNECT BY', 'START WITH', 'PRIOR', 'NOCYCLE', 'ORDER SIBLINGS BY', 'LEVEL', 'CONNECT_BY_ISLEAF', 'CONNECT_BY_ISCYCLE', 'ROWNUM', 'USING', 'WITHIN GROUP', 'PARTITION BY', 'OVER', 'PRIMARY KEY', 'MERGE INTO', 'WHEN MATCHED THEN', 'WHEN NOT MATCHED THEN', 'ROLLUP', 'CUBE', 'GROUPING SETS', 'NATURAL JOIN', 'WITH TIES', 'DEFAULT', 'CHECK', 'TRUNCATE TABLE', 'EXPLAIN PLAN FOR', 'ANALYZE TABLE', 'SYSDATE'];
 
 const setMark = StateEffect.define<{ from: number; to: number; cls: string } | null>();
 const markField = StateField.define<DecorationSet>({

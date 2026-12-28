@@ -16,6 +16,8 @@ export type Ev =
   /** 合并连接比较两侧当前的键：c < 0 左边前进，c > 0 右边前进，0 匹配 */
   | { t: 'merge'; op: number; l: string; r: string; c: number }
   | { t: 'stop'; op: number; n: number }
+  /** 递归 WITH 开始新的一轮：n 是第几轮，rows 是上一轮留下的行数 */
+  | { t: 'level'; op: number; n: number; rows: number }
   | { t: 'dml'; op: number; table: string; rid: number; action: '插入' | '删除' | '更新'; row: Row };
 
 export const HASH_BUCKETS = 16;

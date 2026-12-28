@@ -1,4 +1,4 @@
-import { isDate } from './parser';
+import { isDate } from './format';
 import type { ColType, Column, Row, Value } from './types';
 
 /** 按 RFC 4180 切分：引号内可以有逗号、换行和成对的引号。分隔符自动识别。 */

@@ -27,7 +27,7 @@ function singleFile(): Plugin {
 
 export default defineConfig({
   base: './',
-  test: { testTimeout: 30_000 }, // 机器繁忙时，长查询的墙钟时间会成倍增加
+  test: { testTimeout: 180_000, hookTimeout: 180_000 }, // 机器繁忙时，长查询的墙钟时间会成倍增加
   plugins: [singleFile()],
   build: { modulePreload: false, assetsInlineLimit: 1e8, chunkSizeWarningLimit: 2000 },
 });

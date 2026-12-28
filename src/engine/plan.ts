@@ -1,9 +1,10 @@
 import type { Expr, OrderItem } from './ast';
+import type { Column } from './types';
 import type { Slot } from './expr';
 
 export type Op =
   | 'DUAL' | 'TABLE_FULL' | 'INDEX_SCAN' | 'TABLE_ROWID' | 'NL_JOIN' | 'HASH_JOIN' | 'MERGE_JOIN' | 'UNION_ALL' | 'SET_HASH' | 'FILTER' | 'SORT' | 'HASH_AGG' | 'SCALAR_AGG'
-  | 'VIEW' | 'CONNECT_BY' | 'WINDOW' | 'DISTINCT' | 'STOPKEY' | 'SELECT' | 'INSERT' | 'DELETE' | 'UPDATE' | 'DDL';
+  | 'VIEW' | 'CONNECT_BY' | 'WINDOW' | 'DISTINCT' | 'STOPKEY' | 'SELECT' | 'INSERT' | 'DELETE' | 'UPDATE' | 'MERGE' | 'RECURSIVE' | 'PUMP' | 'DDL';
 
 export interface IndexScan {
   kind: 'unique' | 'range' | 'full' | 'inlist';
@@ -30,6 +31,12 @@ export interface HierInfo {
   nocycle: boolean;
   /** 条件里用到了 PRIOR，需要检查环 */
   check: boolean;
+}
+
+/** MERGE 的两个分支。表达式都以“来源行 + 目标行”为输入；目标行缺失时那一半全是 NULL。 */
+export interface MergeInfo {
+  matched?: { where?: Expr; del?: Expr };
+  missing?: { cols: number[]; vals: Expr[]; where?: Expr; pos: number; end: number };
 }
 
 /** 执行计划节点。估算值由规划器填写，实际值由执行时的统计另外保存。 */
@@ -76,6 +83,14 @@ export interface PlanNode {
   topN?: number;
   groups?: Expr[];
   aggs?: Expr[];
+  /** ROLLUP / CUBE / GROUPING SETS：每种分组保留哪些键（groups 的下标），以及要输出的 GROUPING 函数 */
+  gsets?: number[][];
+  grouping?: Expr[];
+  merge?: MergeInfo;
+  /** 递归 WITH：RECURSIVE 把每一轮的行存在这个编号下，PUMP 从这里取上一轮的行 */
+  pump?: number;
+  /** WITH TIES 用来判断并列的排序键 */
+  ties?: SortKey[];
   items?: { e: Expr; name: string }[];
   limit?: number;
   offset?: number;
@@ -92,6 +107,9 @@ export function* walkPlan(n: PlanNode): Generator<PlanNode> {
   for (const c of n.children) yield* walkPlan(c);
   for (const s of n.subs ?? []) yield* walkPlan(s.plan);
 }
+
+/** 赋值写的是 DEFAULT 时，换成那一列的默认值；没有定义默认值就是 NULL。 */
+export const orDefault = (e: Expr, c: Column): Expr => (e.k === 'lit' && e.dflt ? (c.def ? { ...c.def, pos: e.pos, end: e.end } : { k: 'lit', v: null, pos: e.pos, end: e.end }) : e);
 
 /** 代价常数。单位「1」等于一次随机单块物理读。 */
 export const COST = {

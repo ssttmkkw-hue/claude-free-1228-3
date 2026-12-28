@@ -1,3 +1,5 @@
+import type { Expr } from './ast';
+
 /** 引擎里流动的标量值。DATE 用 'YYYY-MM-DD' 字符串保存，字典序即时间序。 */
 export type Value = number | string | null;
 export type Row = Value[];
@@ -12,6 +14,8 @@ export interface Column {
   prec?: number;
   scale?: number;
   notNull: boolean;
+  /** DEFAULT 表达式：INSERT 没给这一列时用它 */
+  def?: Expr;
   comment?: string;
 }
 

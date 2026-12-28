@@ -26,9 +26,9 @@ npm run build      # 产物是 dist/index.html，单个文件，可放到任何�
 ## 怎么玩
 
 1. 打开后会自动演示一条连接加分组的查询。看计划树上的行数怎样涨起来，下面的数据块怎样一格格变色。
-2. 左侧「引导实验」有 11 个小实验，每个几分钟。跑出预期结果会自动打勾，并解释刚才看到了什么。
+2. 左侧「引导实验」有 13 个小实验，每个几分钟。跑出预期结果会自动打勾，并解释刚才看到了什么。
 3. 往下是「慢查询闯关」的 9 关：在读取次数预算内调优，结果还必须和原来一致。关卡在沙盒里进行，不影响你自己的数据。
-4. 自己写 SQL，按 `Ctrl/⌘ + Enter` 运行。编辑器里有多条语句时，运行光标所在的那条。最近 30 次运行可以从「历史…」取回，结果可以复制或导出成 CSV。
+4. 自己写 SQL，按 `Ctrl/⌘ + Enter` 运行。「只看计划」对增删改和 `MERGE` 同样可用，只画计划，不动数据。编辑器里有多条语句时，运行光标所在的那条。最近 30 次运行可以从「历史…」取回，结果可以复制或导出成 CSV。
 5. 用播放条控制节奏：空格播放或暂停，`←` `→` 单步。单步可以按“每个动作”“每次读块”或“每行结果”走。
 
 颜色含义：**红色是物理读**（从磁盘读入），**蓝色是逻辑读**（缓冲池命中），**橙色是正在动的地方**。
@@ -74,25 +74,44 @@ WHERE e.empno IS NULL OR d.deptno IS NULL;
 -- 层次查询：从总裁往下展开两层
 SELECT LPAD(' ', 4 * (LEVEL - 1)) || ename, job FROM emp
 START WITH mgr IS NULL CONNECT BY PRIOR empno = mgr AND LEVEL <= 2;
+
+-- 递归 WITH：看它一轮一轮地往下找
+WITH r (empno, lv) AS (
+  SELECT empno, 1 FROM emp WHERE mgr IS NULL
+  UNION ALL
+  SELECT e.empno, r.lv + 1 FROM r JOIN emp e ON e.mgr = r.empno
+)
+SELECT lv, COUNT(*) FROM r GROUP BY lv;
+
+-- 明细、小计、总计，只读一遍表
+SELECT deptno, job, COUNT(*), SUM(sal) FROM emp GROUP BY ROLLUP (deptno, job);
+
+-- 有则更新，无则插入
+MERGE INTO dept d
+USING (SELECT 10 no, '总裁办公室' nm FROM dual UNION ALL SELECT 90, '海外事业部' FROM dual) s
+ON (d.deptno = s.no)
+WHEN MATCHED THEN UPDATE SET d.dname = s.nm
+WHEN NOT MATCHED THEN INSERT (deptno, dname) VALUES (s.no, s.nm);
 ```
 
 ## 已实现
 
 **SQL**
-- 查询：`SELECT [DISTINCT]`、`WHERE`、`INNER / LEFT / RIGHT / FULL / CROSS JOIN`（`ON` 或 `USING`，也认识旧式的 `(+)`）、`GROUP BY`、`HAVING`、`ORDER BY … NULLS FIRST/LAST`、`FETCH FIRST`、`OFFSET`、`LIMIT`、`ROWNUM`（截断和编号，经典三层分页可用）、`EXPLAIN PLAN FOR`
+- 查询：`SELECT [DISTINCT]`、`WHERE`、`INNER / LEFT / RIGHT / FULL / CROSS JOIN`（`ON`、`USING` 或 `NATURAL`，也认识旧式的 `(+)`）、`GROUP BY`、`HAVING`、`ORDER BY … NULLS FIRST/LAST`、`FETCH FIRST … [WITH TIES]`、`OFFSET`、`LIMIT`、`ROWNUM`（截断和编号，经典三层分页可用）、`EXPLAIN PLAN FOR`
+- 多级分组：`ROLLUP`、`CUBE`、`GROUPING SETS`，配合 `GROUPING`、`GROUPING_ID`
 - 集合运算：`UNION`、`UNION ALL`、`INTERSECT`、`MINUS`（或 `EXCEPT`），从左到右结合，可用括号改变次序
 - 层次查询：`START WITH`、`CONNECT BY [NOCYCLE]`、`PRIOR`、`LEVEL`、`ORDER SIBLINGS BY`、`SYS_CONNECT_BY_PATH`、`CONNECT_BY_ROOT`、`CONNECT_BY_ISLEAF`、`CONNECT_BY_ISCYCLE`，也能用 `CONNECT BY LEVEL <= n` 造行
-- 子查询：`IN`、`EXISTS`、标量子查询（可关联外层）、`FROM` 里的内联视图、`WITH`
+- 子查询：`IN`（可多列）、`ANY` / `SOME` / `ALL`、`EXISTS`、标量子查询（可关联外层）、`FROM` 里的内联视图、`WITH`（可递归，能发现死循环）
 - 窗口函数：`ROW_NUMBER`、`RANK`、`DENSE_RANK`、`NTILE`、`LAG`、`LEAD`、`FIRST_VALUE`、`LAST_VALUE` 和各聚合函数的 `OVER (PARTITION BY … ORDER BY … ROWS …)`
-- 修改：`INSERT`（可多行，也可 `INSERT … SELECT`）、`UPDATE`、`DELETE`，出错时整条语句回滚
-- 定义：`CREATE TABLE`（主键、唯一、非空，`NUMBER(p, s)` 会检查精度并四舍五入）、`CREATE [UNIQUE] INDEX`（可复合，也可以是函数索引）、`DROP`、`TRUNCATE TABLE`、`ANALYZE TABLE … [FOR ALL COLUMNS]`、`ALTER SYSTEM FLUSH BUFFER_CACHE`
-- 表达式：三值逻辑、`CASE`、`LIKE … ESCAPE`、`IN`、`BETWEEN`、日期运算和四十多个常用函数（含 `DECODE`、`NVL2`、`LISTAGG … WITHIN GROUP`）；空串等同 NULL
+- 修改：`INSERT`（可多行，也可 `INSERT … SELECT`）、`UPDATE`（可多列一起赋值）、`DELETE`、`MERGE`，出错时整条语句回滚
+- 定义：`CREATE TABLE`（主键、唯一、非空、`DEFAULT`、`CHECK`，`NUMBER(p, s)` 会检查精度并四舍五入）、`CREATE TABLE … AS SELECT`、`CREATE [UNIQUE] INDEX`（可复合，也可以是函数索引）、`DROP`、`TRUNCATE TABLE`、`ANALYZE TABLE … [FOR ALL COLUMNS]`、`ALTER SYSTEM FLUSH BUFFER_CACHE`
+- 表达式：三值逻辑、`CASE`、`LIKE … ESCAPE`、`IN`、`BETWEEN`、日期运算、`CAST` 和六十多个常用函数（含正则、中位数与标准差、 `DECODE`、`NVL2`、`LISTAGG … WITHIN GROUP`）；空串等同 NULL
 - 报错定位到行列，附 ORA 编号和中文修改建议，能识别拼错的关键字和中文标点
 
 **引擎**
 - 1 KB 页式存储，LRU 缓冲池，区分逻辑读和物理读，脏块淘汰时写回
 - 真实的 B+ 树：批量建树、插入、对半分裂与 90-10 分裂、删除、正反向范围扫描
-- 算子：全表扫描、索引唯一 / 范围 / 全 / IN 列表扫描、回表、嵌套循环、哈希连接、排序合并连接、集合运算、层次展开、过滤、排序、Top-N 排序、哈希分组、去重、提前停止
+- 算子：全表扫描、索引唯一 / 范围 / 全 / IN 列表扫描、回表、嵌套循环、哈希连接、排序合并连接、集合运算、层次展开、递归、多级分组、过滤、排序、Top-N 排序、哈希分组、去重、提前停止
 - 代价优化器：连接顺序枚举、选择率估算、聚簇因子、覆盖索引、函数索引（按表达式匹配，并为它收集统计信息）、借索引免排序、谓词下推、外连接消除（`FULL` 逐级降为 `LEFT`、`RIGHT` 或内连接）、子查询展开（半连接、反连接，正确处理 `NOT IN` 遇到 NULL）、可选直方图
 - Oracle 风格提示：`FULL`、`INDEX`、`NO_INDEX`、`USE_NL`、`USE_HASH`、`USE_MERGE`、`LEADING`、`NO_UNNEST`
 
@@ -118,7 +137,9 @@ START WITH mgr IS NULL CONNECT BY PRIOR empno = mgr AND LEVEL <= 2;
 - 层次查询的 `FROM` 里只能有一张表或一个内联视图；`CONNECT BY` 条件里不能用子查询
 - 排序合并连接只用于内连接的等值条件
 - `RIGHT / FULL JOIN` 左边有多张表时，先整体连好左边，再做外连接，不参与次序调换
-- 暂不支持 `MERGE`、`NATURAL JOIN`、递归 `WITH` 和降序索引
+- `DATE` 只有日期，没有时分秒；`TO_CHAR` 不输出 Oracle 在正数前留的那个空格
+- 递归 `WITH` 按层推进（广度优先），不支持 `SEARCH` 和 `CYCLE` 子句；超过 2 万轮会中止
+- 暂不支持外键、视图、`ALTER TABLE` 和降序索引
 
 ## 测试
 
@@ -128,7 +149,7 @@ FUZZ=400 npm test  # 加大随机量
 npm run build && npm run e2e   # 用本机 Chrome 走一遍界面
 ```
 
-对照测试会随机生成表、索引和查询，同一条 SQL 分别交给本引擎和 Node 自带的 SQLite，覆盖各种连接、子查询、窗口函数和集合运算；`CONNECT BY` 与 SQLite 的递归 `WITH` 对照，`(+)` 与 `LEFT JOIN` 对照。每条查询还会强制换用多种执行计划各跑一遍，所有结果都必须一致。
+对照测试会随机生成表、索引和查询，同一条 SQL 分别交给本引擎和 Node 自带的 SQLite，覆盖各种连接、子查询、窗口函数和集合运算；`CONNECT BY` 与 SQLite 的递归 `WITH` 对照，`(+)` 与 `LEFT JOIN` 对照，`ROLLUP` 等与逐个分组再拼接对照，`MERGE` 与分步的更新、删除、插入对照，执行后还会检查索引有没有错乱。每条查询还会强制换用多种执行计划各跑一遍，所有结果都必须一致。
 
 ## 代码结构
 
@@ -146,5 +167,5 @@ tests/        测试
 
 ## 后续计划
 
-- `MERGE`、递归 `WITH`
+- `ALTER TABLE`、视图、外键
 - 重做日志与崩溃恢复动画

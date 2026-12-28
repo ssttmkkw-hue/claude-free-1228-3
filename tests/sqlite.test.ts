@@ -45,6 +45,7 @@ function subPred(r: R, al: string[]): string {
     () => `${o} ${not}IN (SELECT ${i}.${c} FROM ${t} ${i}${w(corr, local)})`,
     () => `${o} ${not}IN (SELECT MAX(${i}.${c}) FROM ${t} ${i}${w(local)} GROUP BY ${i}.S)`,
     () => `${not}EXISTS (SELECT 1 FROM ${t} ${i}${w(corr, local)})`,
+    () => `(${o}, ${r.pick(al)}.B) ${not}IN (SELECT ${i}.${c}, ${i}.B FROM ${t} ${i}${w(local, r.p(0.3) ? corr : '')})`,
     () => `${not}EXISTS (SELECT 1 FROM ${t} ${i} JOIN T1 ${i}J ON ${i}J.A = ${i}.B${w(corr, local)})`,
     () => `${o} ${r.pick(['=', '>', '<='])} (SELECT ${r.pick(['MAX', 'MIN', 'COUNT', 'SUM'])}(${i}.${c}) FROM ${t} ${i}${w(r.p(0.6) ? corr : '', local)})`,
     // 两层嵌套，最里层引用最外层
@@ -200,5 +201,99 @@ describe('与 SQLite 随机对照', () => {
         for (const m of [{}, { noIndex: true }]) expect(norm(mine.run(sql, m).rows, false), `种子 ${seed}：${sql}`).toEqual(want);
       }
     }
+  }, 600_000);
+
+  const rowsOf = (lite: InstanceType<typeof DatabaseSync>, sql: string, ordered = false) => { const st = lite.prepare(sql); st.setReturnArrays(true); return norm(st.all() as unknown as Row[], ordered); };
+
+  it('ROLLUP / CUBE / GROUPING SETS 等于逐个分组再拼起来', () => {
+    for (let seed = 1; seed <= ROUNDS; seed++) {
+      const r = rng(seed * 32452843), { mine, lite } = setup(r);
+      for (let i = 0; i < 15; i++) {
+        const [a, b, c] = r.pick([['X.A', 'X.B', 'X.S'], ['X.S', 'X.B', 'X.A'], ['X.A + 1', 'X.S', 'X.B']]);
+        const [text, sets] = r.pick<[string, string[][]]>([
+          [`ROLLUP (${a}, ${b})`, [[a, b], [a], []]], [`CUBE (${a}, ${b})`, [[a, b], [a], [b], []]], [`${c}, ROLLUP (${a})`, [[c, a], [c]]], [`ROLLUP ((${a}, ${b}), ${c})`, [[a, b, c], [a, b], []]],
+          [`GROUPING SETS ((${a}, ${b}), ${c}, ())`, [[a, b], [c], []]], [`GROUPING SETS (${a}, ${a})`, [[a], [a]]], [`GROUPING SETS (ROLLUP (${a}), ${b})`, [[a], [], [b]]], [`${a}, CUBE (${a}, ${b})`, [[a, b], [a], [a, b], [a]]], ['()', [[]]],
+        ]);
+        const where = r.p(0.5) ? ` WHERE ${pred(r, ['X'])}` : '', join = r.p(0.3) ? ' LEFT JOIN T2 Y ON Y.A = X.A' : '';
+        const keys = [a, b, c].filter((k) => sets.some((s) => s.includes(k)));
+        const agg = 'COUNT(*), SUM(X.A), MIN(X.S), COUNT(DISTINCT X.B)', having = r.p(0.3) ? ' HAVING COUNT(*) > 2' : '';
+        const sql = `SELECT ${[...keys, ...keys.map((k) => `GROUPING(${k})`), agg].join(', ')} FROM T1 X${join}${where} GROUP BY ${text}${having}`;
+        const want = sets.map((s) => `SELECT * FROM (SELECT ${[...keys.map((k) => (s.includes(k) ? k : 'NULL')), ...keys.map((k) => (s.includes(k) ? 0 : 1)), agg].join(', ')} FROM T1 X${join}${where}${s.length ? ` GROUP BY ${s.join(', ')}` : ''}${having})`).join(' UNION ALL ');
+        expect(norm(mine.run(sql).rows, false), `种子 ${seed}：${sql}`).toEqual(rowsOf(lite, want));
+      }
+    }
+  }, 600_000);
+
+  it('递归 WITH', () => {
+    for (let seed = 1; seed <= ROUNDS; seed++) {
+      const r = rng(seed * 49979687), { mine, lite } = setup(r);
+      for (let i = 0; i < 12; i++) {
+        const deep = 1 + r.int(3), t = r.pick(['T1', 'T2']), k = r.pick(['A', 'B', 'ID']), extra = r.p(0.5) ? ` AND ${pred(r, ['X'], 1)}` : '';
+        const from = r.p(0.5) ? `R JOIN ${t} X ON X.${k} = R.V` : `${t} X, R`, on = from.includes('JOIN') ? '' : ` AND X.${k} = R.V`;
+        const sql = `R(ID, V, L, P) AS (SELECT ID, A, 1, NULL FROM ${t} WHERE ID < 6 UNION ALL SELECT X.ID, X.A, R.L + 1, R.ID FROM ${from} WHERE R.L < ${deep}${on}${extra}) SELECT ${r.pick(['ID, V, L, P FROM R', 'L, COUNT(*), SUM(V) FROM R GROUP BY L', 'R.ID, Z.S FROM R JOIN T3 Z ON Z.ID = R.ID', `COUNT(*) FROM T1 WHERE A ${r.p(0.5) ? 'NOT ' : ''}IN (SELECT V FROM R)`, 'A.ID, B.L FROM R A JOIN R B ON A.P = B.ID AND A.L = B.L + 1'])}`;
+        const want = rowsOf(lite, `WITH RECURSIVE ${sql}`);
+        for (const m of [{}, { noIndex: true, join: 'hash' as const }, { join: 'nl' as const }, { join: 'merge' as const }]) expect(norm(mine.run(`WITH ${sql}`, m).rows, false), `种子 ${seed}：${sql}`).toEqual(want);
+      }
+    }
+  }, 600_000);
+
+  it('ANY / ALL 的三值逻辑', () => {
+    for (let seed = 1; seed <= ROUNDS; seed++) {
+      const r = rng(seed * 67867967), { mine, lite } = setup(r);
+      for (let i = 0; i < 15; i++) {
+        const op = r.pick(['=', '<>', '<', '>', '<=', '>=']), any = r.p(0.5), c = r.pick(['A', 'B']), src = `FROM T2 Q WHERE ${r.p(0.4) ? 'Q.B = X.B' : pred(r, ['Q'], 1)}`, x = r.pick(['X.A', 'X.B']);
+        const p = `${x} ${op} ${any ? r.pick(['ANY', 'SOME']) : 'ALL'} (SELECT Q.${c} ${src})`;
+        const hit = (s: string) => `EXISTS (SELECT 1 ${src} AND ${s})`;
+        const want = rowsOf(lite, `SELECT X.ID, CASE WHEN ${hit(any ? `${x} ${op} Q.${c}` : `NOT (${x} ${op} Q.${c})`)} THEN ${any ? 1 : 0} WHEN ${hit(`(${x} ${op} Q.${c}) IS NULL`)} THEN NULL ELSE ${any ? 0 : 1} END FROM T1 X`);
+        const sql = `SELECT X.ID, CASE WHEN ${p} THEN 1 WHEN NOT (${p}) THEN 0 END FROM T1 X`;
+        expect(norm(mine.run(sql).rows, false), `种子 ${seed}：${sql}`).toEqual(want);
+        const only = want.filter((w) => JSON.parse(w)[1] === 1).map((w) => JSON.stringify([JSON.parse(w)[0]])).sort();
+        for (const m of [{}, { noIndex: true }]) expect(norm(mine.run(`SELECT X.ID FROM T1 X WHERE ${p}`, m).rows, false), `种子 ${seed}：WHERE ${p}`).toEqual(only);
+      }
+    }
+  }, 600_000);
+
+  it('NATURAL JOIN', () => {
+    for (let seed = 1; seed <= ROUNDS; seed++) {
+      const r = rng(seed * 86028121), { mine, lite } = setup(r);
+      for (let i = 0; i < 10; i++) {
+        const k = r.pick(['A', 'S', 'A, B']), first = k[0], kind = r.pick(['', 'LEFT ', 'RIGHT ', 'FULL ', 'INNER ']);
+        const sql = `SELECT ${first}, U, W FROM (SELECT ID U, ${k} FROM T1) X NATURAL ${kind}JOIN (SELECT ID W, ${k} FROM T2) Y`;
+        for (const m of [{}, { join: 'nl' as const }]) expect(norm(mine.run(sql, m).rows, false), `种子 ${seed}：${sql}`).toEqual(rowsOf(lite, sql));
+      }
+    }
+  }, 600_000);
+
+  it('MERGE 之后表的内容正确，索引也没有错乱', () => {
+    let hits = 0;
+    for (let seed = 1; seed <= ROUNDS; seed++) {
+      const r = rng(seed * 104395301), { mine, lite } = setup(r);
+      for (let i = 0; i < 6; i++) {
+        // 来源按连接键分组，保证每个目标行最多匹配一个来源行
+        const k = r.pick(['A', 'ID']), src = `(SELECT ${k} K, MAX(B) B, MAX(S) S FROM T2 WHERE ${pred(r, ['T2'], 1)} GROUP BY ${k})`;
+        const upd = r.p(0.8), ins = !upd || r.p(0.7), uw = r.p(0.4) ? `Q.B > ${r.int(3) - 2}` : '', dw = upd && r.p(0.4) ? `T.B = ${r.int(5) - 2}` : '', iw = r.p(0.4) ? 'Q.K > 3' : '';
+        const hint = r.pick(['', '/*+ USE_NL(T) */ ', '/*+ USE_HASH(T) */ ', '/*+ FULL(T) */ ']);
+        const sql = `MERGE ${hint}INTO T1 T USING ${src} Q ON (T.${k} = Q.K)${upd ? ` WHEN MATCHED THEN UPDATE SET B = Q.B, S = T.S${uw && ` WHERE ${uw}`}${dw && ` DELETE WHERE ${dw}`}` : ''}${ins ? ` WHEN NOT MATCHED THEN INSERT (ID, ${k === 'A' ? 'A, ' : ''}S) VALUES (${k === 'A' ? '500 + COALESCE(Q.K, 0), Q.K' : 'Q.K'}, Q.S)${iw && ` WHERE ${iw}`}` : ''}`;
+        lite.exec(`CREATE TEMP TABLE Q AS SELECT * FROM ${src}; CREATE TEMP TABLE N AS SELECT * FROM Q WHERE NOT EXISTS (SELECT 1 FROM T1 T WHERE T.${k} = Q.K)`);
+        if (upd) {
+          lite.exec(`CREATE TEMP TABLE H AS SELECT T.rowid R FROM T1 T JOIN Q ON T.${k} = Q.K${uw && ` WHERE ${uw}`}; UPDATE T1 SET B = (SELECT Q.B FROM Q WHERE Q.K = T1.${k}) WHERE rowid IN (SELECT R FROM H)`);
+          if (dw) lite.exec(`DELETE FROM T1 AS T WHERE T.rowid IN (SELECT R FROM H) AND ${dw}`);
+          lite.exec('DROP TABLE H');
+        }
+        if (ins) lite.exec(`INSERT INTO T1 (ID, ${k === 'A' ? 'A, ' : ''}S) SELECT ${k === 'A' ? '500 + COALESCE(Q.K, 0), Q.K' : 'Q.K'}, Q.S FROM N Q${iw && ` WHERE ${iw}`}`);
+        lite.exec('DROP TABLE Q; DROP TABLE N');
+        const bare = `EXPLAIN PLAN FOR ${sql}`, before = norm(mine.run('SELECT * FROM T1').rows, false);
+        mine.run(bare);
+        expect(norm(mine.run('SELECT * FROM T1').rows, false)).toEqual(before); // 只看计划不会改动数据
+        hits += mine.run(sql).affected;
+        const all = 'SELECT ID, A, B, S FROM T1';
+        expect(norm(mine.run(all).rows, false), `种子 ${seed}：${sql}`).toEqual(rowsOf(lite, all));
+        for (const w of ['A = 5', 'B = 1 AND S = \'a\'', "UPPER(S) = 'AB'", 'A + 1 = 4', 'ID > 499', 'A + B = 3']) {
+          const s = `${all} WHERE ${w}`;
+          for (const m of [{}, { noIndex: true }]) expect(norm(mine.run(s, m).rows, false), `种子 ${seed}：${sql}\n之后 ${s}`).toEqual(rowsOf(lite, s));
+        }
+      }
+    }
+    expect(hits).toBeGreaterThan(50);
   }, 600_000);
 });
