@@ -1,0 +1,109 @@
+import type { Database, RunResult } from '../engine';
+import { walkPlan } from '../engine';
+
+export interface LabStep {
+  text: string;
+  sql?: string;
+  /** 跑到「计划对比」页的两条 SQL */
+  compare?: [string, string];
+  /** 判断这一步是否完成；对比步骤点击即完成 */
+  check?: (r: RunResult) => boolean;
+  after: string;
+  /** 建议打开的面板 */
+  tab?: 'storage' | 'tree' | 'op' | 'opt' | 'syntax' | 'log';
+}
+export interface Lab { id: string; title: string; goal: string; setup?: string[]; steps: LabStep[] }
+
+const has = (r: RunResult, label: string, obj?: string) => !!r.plan && [...walkPlan(r.plan)].some((n) => n.label.startsWith(label) && (!obj || n.obj === obj));
+const on = (r: RunResult, re: RegExp) => re.test(r.sql.replace(/\s+/g, ' '));
+
+/** setup 里的 DROP 允许失败：对象不存在时忽略即可。 */
+export function prepareLab(db: Database, lab: Lab) {
+  for (const s of lab.setup ?? []) { try { db.run(s); } catch { /* 对象本来就不存在 */ } }
+}
+
+export const LABS: Lab[] = [
+  {
+    id: 'first', title: '一条 SELECT 的一生', goal: '认识解析、优化、执行三个阶段，分清逻辑读和物理读。', setup: ['alter system flush buffer_cache'],
+    steps: [
+      { text: '先让最普通的一条查询跑起来。注意右侧计划树上的数字怎样一点点涨上去。', sql: "SELECT ename, job, sal\nFROM   emp\nWHERE  sal > 60000", tab: 'storage', check: (r) => has(r, 'TABLE ACCESS FULL', 'EMP') && r.physical > 40, after: 'EMP 有 44 个数据块，全表扫描把它们逐个读了一遍。缓冲池刚清空，所以 44 次逻辑读全都是红色的物理读。' },
+      { text: '原样再运行一次，盯住物理读。', sql: "SELECT ename, job, sal\nFROM   emp\nWHERE  sal > 60000", tab: 'storage', check: (r) => has(r, 'TABLE ACCESS FULL', 'EMP') && r.physical === 0, after: '物理读变成 0，逻辑读仍是 44。缓存省掉的是磁盘等待，不是工作量。所以调优时先看逻辑读：它不会因为“刚好在内存里”而骗人。' },
+      { text: '换一张比缓冲池还大的表。ORDERS 有 128 块，缓冲池默认只有 48 格。运行两遍，看看第二遍有没有变快。', sql: 'SELECT COUNT(*), SUM(amount) FROM orders', tab: 'storage', check: (r) => has(r, 'TABLE ACCESS FULL', 'ORDERS') && r.physical > 100, after: '第二遍照样是 128 次物理读：读到后面时，前面的块早被 LRU 淘汰了。真实的 Oracle 会让大表扫描绕开 LRU 热端，正是为了避免这种“冲刷”。' },
+    ],
+  },
+  {
+    id: 'index', title: '索引上场：128 块变成几块', goal: '亲手建一个索引，对比前后的读取次数。', setup: ['drop index idx_lab_cust', 'drop index idx_orders_cust'],
+    steps: [
+      { text: '查某位客户的订单。现在 CUSTOMER_ID 上没有索引。', sql: 'SELECT * FROM orders WHERE customer_id = 42', check: (r) => has(r, 'TABLE ACCESS FULL', 'ORDERS'), after: '为了几行数据读了 128 块。引擎没有别的办法知道这些行在哪里。' },
+      { text: '建一个索引。', sql: 'CREATE INDEX idx_lab_cust ON orders (customer_id)', check: (r) => r.stmt.k === 'createIndex', after: '索引把所有 CUSTOMER_ID 排好序，每个键值后面挂着 ROWID，也就是那一行的门牌号。' },
+      { text: '同一条查询再来一次，打开「索引树」面板，看它怎样从根一路走到叶子。', sql: 'SELECT * FROM orders WHERE customer_id = 42', tab: 'tree', check: (r) => has(r, 'INDEX RANGE SCAN') && r.logical < 20, after: '读取次数降到个位数：三层树各读一块，再按 ROWID 回表取整行。' },
+      { text: '把两种走法放在一起比，点「开始赛跑」看差距。', compare: ['SELECT /*+ FULL(o) */ *\nFROM orders o WHERE customer_id = 42', 'SELECT /*+ INDEX(o) */ *\nFROM orders o WHERE customer_id = 42'], after: '两边都以相同速度读块，索引一侧几乎立刻到达终点。' },
+    ],
+  },
+  {
+    id: 'reject', title: '有索引，优化器偏不用', goal: '理解选择率和聚簇因子，知道索引什么时候会帮倒忙。',
+    steps: [
+      { text: '查一周的订单。ORDER_DATE 上有索引。', sql: "SELECT * FROM orders\nWHERE  order_date BETWEEN DATE '2024-03-01' AND DATE '2024-03-07'", tab: 'opt', check: (r) => has(r, 'INDEX RANGE SCAN', 'IDX_ORDERS_DATE'), after: '只取约 1.7% 的行，走索引很划算。「优化器」面板里能看到选择率是怎么估出来的。' },
+      { text: '把范围放大到十个月，看看优化器还选不选索引。', sql: "SELECT * FROM orders\nWHERE  order_date >= DATE '2024-03-01'", tab: 'opt', check: (r) => has(r, 'TABLE ACCESS FULL', 'ORDERS'), after: '要取八成多的行，逐行回表的随机读比一口气读完整张表更贵，索引落选。落选理由就写在候选计划旁边。' },
+      { text: '用提示强迫它走索引，验证优化器说得对不对。', sql: "SELECT /*+ INDEX(orders idx_orders_date) */ * FROM orders\nWHERE  order_date >= DATE '2024-03-01'", tab: 'storage', check: (r) => has(r, 'INDEX RANGE SCAN') && r.logical > 200, after: '逻辑读明显高于全表扫描的 128 次。「没走索引」不等于「优化器犯傻」。' },
+      { text: '再看聚簇因子。按部门查员工，只取一个部门，却照样可能放弃索引。', sql: 'SELECT * FROM emp WHERE deptno = 30', tab: 'opt', check: (r) => has(r, 'TABLE ACCESS FULL', 'EMP'), after: '同部门的员工散落在各个块里，聚簇因子远大于块数，回表几乎每次都换一块。订单表按日期写入，同一天的行挨在一起，所以日期索引好用得多。' },
+    ],
+  },
+  {
+    id: 'broken', title: '索引失效的四种写法', goal: '学会诊断“明明有索引却没走”，并逐个改写。',
+    steps: [
+      { text: '手机号是字符串列，这里却拿数字去比。', sql: 'SELECT * FROM emp WHERE phone = 13800000001', tab: 'opt', check: (r) => has(r, 'TABLE ACCESS FULL', 'EMP') && !!r.opt?.rels[0].notes.length, after: '发生了隐式转换：每一行的 PHONE 都先被 TO_NUMBER，索引里存的却是原始字符串。看「优化器」里的诊断。' },
+      { text: '加上引号，类型对齐。', sql: "SELECT * FROM emp WHERE phone = '13800000001'", tab: 'opt', check: (r) => has(r, 'INDEX UNIQUE SCAN', 'IDX_EMP_PHONE'), after: '唯一索引扫描，3 次逻辑读。只差一对引号。' },
+      { text: '把函数套在列上，也会让索引失效。', sql: "SELECT * FROM orders\nWHERE  TO_CHAR(order_date, 'YYYY-MM-DD') = '2024-06-18'", tab: 'opt', check: (r) => has(r, 'TABLE ACCESS FULL', 'ORDERS'), after: '索引按 ORDER_DATE 排序，不按 TO_CHAR 的结果排序。' },
+      { text: '把运算挪到常量一侧。', sql: "SELECT * FROM orders\nWHERE  order_date = DATE '2024-06-18'", tab: 'opt', check: (r) => has(r, 'INDEX RANGE SCAN', 'IDX_ORDERS_DATE'), after: '同样的语义，换个写法就能定位。原则：让索引列“裸着”站在比较符的一边。' },
+      { text: '最后一种：通配符打头的 LIKE。', sql: "SELECT ename, phone FROM emp WHERE phone LIKE '%0001'", tab: 'opt', check: (r) => has(r, 'TABLE ACCESS FULL', 'EMP'), after: "开头未知，就没有起点可找，像查字典却只知道最后一个字。改成 LIKE '138%' 再试试，它能走范围扫描。" },
+    ],
+  },
+  {
+    id: 'order', title: '借索引的顺序省掉排序', goal: '看懂叶子链表、反向扫描和 STOPKEY 的配合。',
+    steps: [
+      { text: '取金额最高的 5 笔订单。AMOUNT 上没有索引。', sql: 'SELECT order_id, amount FROM orders\nORDER BY amount DESC\nFETCH FIRST 5 ROWS ONLY', tab: 'op', check: (r) => has(r, 'SORT ORDER BY STOPKEY'), after: '得看完全部 3000 行才知道谁是前 5。好在 STOPKEY 排序只保留 5 行，不用存下全部。' },
+      { text: '换成取最近的 5 笔。ORDER_DATE 上有索引。', sql: 'SELECT * FROM orders\nORDER BY order_date DESC\nFETCH FIRST 5 ROWS ONLY', tab: 'tree', check: (r) => has(r, 'INDEX FULL SCAN DESCENDING') && r.logical < 15, after: '排序节点不见了。引擎直接走到最右边的叶子，沿链表往回拿 5 条就停工。分页查询的提速秘诀就在这里。' },
+      { text: '看一次范围扫描怎样在叶子之间横向移动。用「单步」慢慢看。', sql: 'SELECT order_id FROM orders\nWHERE order_id BETWEEN 100 AND 160', tab: 'tree', check: (r) => has(r, 'INDEX RANGE SCAN', 'PK_ORDERS'), after: '只从根下降一次，之后沿叶子链表横着走。又因为只要 ORDER_ID，索引里已经有了，所以连回表都省掉：这叫覆盖索引。' },
+    ],
+  },
+  {
+    id: 'split', title: 'B+ 树的分裂与长高', goal: '亲眼看到一次 INSERT 怎样让叶子分裂、让树长高。',
+    setup: ['drop table lab_split', 'create table lab_split (n number not null)', 'create index idx_lab_split on lab_split (n) fanout 4', 'insert into lab_split values (10),(20),(30),(40)'],
+    steps: [
+      { text: '准备好了一张小表，索引每个节点最多放 4 个键（FANOUT 是解剖室的扩展语法），现在正好放满。插入第 5 个。', sql: 'INSERT INTO lab_split VALUES (25)', tab: 'tree', check: (r) => r.stmt.k === 'insert' && r.events.some((e) => e.t === 'bt' && e.ev.b === 'grow'), after: '叶子装不下，一分为二，中间的键被推上去成了新的根。B+ 树是从底部往上长的，所以所有叶子永远一样深。' },
+      { text: '一次插入多个递增的键。', sql: 'INSERT INTO lab_split\nVALUES (50),(60),(70),(80),(90),(100)', tab: 'tree', check: (r) => r.stmt.k === 'insert' && r.events.filter((e) => e.t === 'bt' && e.ev.b === 'split').length >= 1, after: '递增的键总落在最右边。引擎用了“90-10 分裂”，左边的叶子保持装满。用序列做主键空间利用率高，原因就在这里。' },
+      { text: '再往中间插几个，看看分裂有什么不同。', sql: 'INSERT INTO lab_split\nVALUES (22),(24),(26),(28),(23),(27)', tab: 'tree', check: (r) => r.stmt.k === 'insert' && r.events.some((e) => e.t === 'bt' && e.ev.b === 'split' && !e.ev.rightmost), after: '中间的插入是对半分裂，叶子只剩半满。UUID 当主键的索引会更胖，道理相同。想继续玩，可以去「B+ 树标本」页。' },
+    ],
+  },
+  {
+    id: 'join', title: '嵌套循环，还是哈希连接', goal: '弄清两种连接各自适合什么场景。', setup: ['drop index idx_lab_cust', 'create index idx_lab_cust on orders (customer_id)'],
+    steps: [
+      { text: '查一位客户的订单，外层只有 1 行。', sql: 'SELECT c.name, o.order_id, o.amount\nFROM   customers c\nJOIN   orders o ON o.customer_id = c.customer_id\nWHERE  c.customer_id = 7', tab: 'opt', check: (r) => has(r, 'NESTED LOOPS'), after: '外层 1 行，内层沿索引找几行，嵌套循环几乎不花力气。' },
+      { text: '去掉条件，统计每个城市的销售额。', sql: 'SELECT c.city, COUNT(*) 订单数, SUM(o.amount) 销售额\nFROM   customers c\nJOIN   orders o ON o.customer_id = c.customer_id\nGROUP  BY c.city\nORDER  BY 销售额 DESC', tab: 'op', check: (r) => has(r, 'HASH JOIN'), after: '两边都要读全。哈希连接把较小的客户表装进哈希表，订单表只扫一遍，逐行探测。' },
+      { text: '强制用嵌套循环跑同样的连接，两边对比一下。', compare: ['SELECT c.city, SUM(o.amount)\nFROM customers c JOIN orders o ON o.customer_id = c.customer_id\nGROUP BY c.city', 'SELECT /*+ LEADING(c o) USE_NL(o) INDEX(o) */ c.city, SUM(o.amount)\nFROM customers c JOIN orders o ON o.customer_id = c.customer_id\nGROUP BY c.city'], after: '嵌套循环要对几百位客户各查一次索引、再随机回表几千次。小驱动表加高选择性索引时它最快，大批量时该让位给哈希连接。' },
+    ],
+  },
+  {
+    id: 'left', title: 'LEFT JOIN 与 ROWNUM 的陷阱', goal: '避开两个最常见的“结果不对”。',
+    steps: [
+      { text: '列出每个部门里月薪超过 5 万的人，没有的部门也要显示。条件写在 ON 里。', sql: 'SELECT d.dname, e.ename, e.sal\nFROM   dept d\nLEFT JOIN emp e ON e.deptno = d.deptno AND e.sal > 50000\nORDER BY d.deptno', check: (r) => has(r, 'HASH JOIN OUTER') || has(r, 'NESTED LOOPS OUTER') || has(r, 'HASH JOIN RIGHT OUTER'), after: '「战略规划部」没有员工，以 NULL 补齐出现在结果里。' },
+      { text: '把条件挪到 WHERE。结果会少几行，注意「优化器」里的改写说明。', sql: 'SELECT d.dname, e.ename, e.sal\nFROM   dept d\nLEFT JOIN emp e ON e.deptno = d.deptno\nWHERE  e.sal > 50000\nORDER BY d.deptno', tab: 'opt', check: (r) => !!r.opt?.rewrites.some((x) => x.startsWith('外连接消除')), after: 'WHERE 在连接之后执行，NULL > 50000 不成立，补出来的行全被丢掉。优化器看穿了这一点，直接把它改成内连接。' },
+      { text: '想取工资最高的 5 个人，用 ROWNUM 这样写对吗？', sql: 'SELECT ename, sal FROM emp\nWHERE  ROWNUM <= 5\nORDER BY sal DESC', check: (r) => on(r, /rownum/i) && has(r, 'COUNT STOPKEY') && has(r, 'SORT ORDER BY'), after: '看计划树：COUNT STOPKEY 在 SORT 下面，先随便取了 5 行，再对这 5 行排序。' },
+      { text: '正确的写法。', sql: 'SELECT ename, sal FROM emp\nORDER BY sal DESC\nFETCH FIRST 5 ROWS ONLY', check: (r) => has(r, 'SORT ORDER BY STOPKEY') && r.rows.length === 5, after: '这一次先排序，后截断。两个节点的上下次序，决定了结果的对错。恭喜完成全部实验！' },
+    ],
+  },
+];
+
+export const EXAMPLES: { group: string; title: string; sql: string }[] = [
+  { group: '入门', title: '高薪员工', sql: 'SELECT ename, job, sal\nFROM   emp\nWHERE  sal > 60000\nORDER  BY sal DESC' },
+  { group: '入门', title: '主键查询', sql: 'SELECT * FROM orders WHERE order_id = 1234' },
+  { group: '入门', title: '一周订单（范围扫描）', sql: "SELECT order_id, order_date, amount\nFROM   orders\nWHERE  order_date BETWEEN DATE '2024-03-01' AND DATE '2024-03-07'" },
+  { group: '连接与聚合', title: '各部门人数与平均薪资', sql: 'SELECT d.dname 部门, COUNT(*) 人数, ROUND(AVG(e.sal)) 平均月薪\nFROM   emp e\nJOIN   dept d ON d.deptno = e.deptno\nGROUP  BY d.dname\nHAVING COUNT(*) > 30\nORDER  BY 平均月薪 DESC' },
+  { group: '连接与聚合', title: '四表连接：客户买过什么', sql: 'SELECT c.name, o.order_date, p.name 商品, i.qty\nFROM   customers c\nJOIN   orders o      ON o.customer_id = c.customer_id\nJOIN   order_items i ON i.order_id = o.order_id\nJOIN   products p    ON p.product_id = i.product_id\nWHERE  c.customer_id = 7\nORDER  BY o.order_date' },
+  { group: '连接与聚合', title: '类目销售额排行', sql: 'SELECT p.category 类目, SUM(i.qty * i.price) 销售额\nFROM   order_items i\nJOIN   products p ON p.product_id = i.product_id\nGROUP  BY p.category\nORDER  BY 销售额 DESC' },
+  { group: '连接与聚合', title: '从没下过单的客户', sql: 'SELECT c.customer_id, c.name\nFROM   customers c\nLEFT JOIN orders o ON o.customer_id = c.customer_id\nWHERE  o.order_id IS NULL' },
+  { group: '优化器', title: '倾斜列：状态 = 退款中', sql: "-- 先看估算偏差，再执行下一行收集直方图，然后重跑\n-- ANALYZE TABLE orders COMPUTE STATISTICS FOR ALL COLUMNS\nSELECT * FROM orders WHERE status = '退款中'" },
+  { group: '优化器', title: '强制哈希连接', sql: 'SELECT /*+ LEADING(d e) USE_HASH(e) */ d.dname, e.ename\nFROM   dept d\nJOIN   emp e ON e.deptno = d.deptno\nWHERE  d.deptno = 60' },
+  { group: '修改数据', title: '建表、建索引、插入', sql: "CREATE TABLE notes (\n  id    NUMBER PRIMARY KEY,\n  title VARCHAR2(40) NOT NULL,\n  score NUMBER\n);\nCREATE INDEX idx_notes_score ON notes (score) FANOUT 4;\nINSERT INTO notes VALUES (1,'甲',90),(2,'乙',75),(3,'丙',88),(4,'丁',60),(5,'戊',99);" },
+];

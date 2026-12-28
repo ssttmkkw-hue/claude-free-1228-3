@@ -1,0 +1,127 @@
+import type { Column, ExprType, Value } from './types';
+
+interface Pos { pos: number; end: number; type?: ExprType }
+export type Expr =
+  | ({ k: 'lit'; v: Value } & Pos)
+  | ({ k: 'col'; table?: string; name: string } & Pos)
+  | ({ k: 'star'; table?: string } & Pos)
+  | ({ k: 'bin'; op: string; l: Expr; r: Expr } & Pos)
+  | ({ k: 'un'; op: 'NOT' | '-'; e: Expr } & Pos)
+  | ({ k: 'in'; e: Expr; list: Expr[]; not: boolean } & Pos)
+  | ({ k: 'between'; e: Expr; lo: Expr; hi: Expr; not: boolean } & Pos)
+  | ({ k: 'like'; e: Expr; pat: Expr; not: boolean } & Pos)
+  | ({ k: 'isnull'; e: Expr; not: boolean } & Pos)
+  | ({ k: 'case'; whens: { c: Expr; v: Expr }[]; els?: Expr } & Pos)
+  | ({ k: 'fn'; name: string; args: Expr[]; star?: boolean; distinct?: boolean; implicit?: boolean } & Pos);
+
+export interface SelectItem { e: Expr; alias?: string }
+export interface TableRef { name: string; alias: string; join: 'first' | 'cross' | 'inner' | 'left'; on?: Expr; pos: number; end: number }
+export interface OrderItem { e: Expr; desc: boolean; nullsFirst?: boolean }
+export interface Hint { name: string; args: string[] }
+
+export interface SelectStmt {
+  k: 'select';
+  distinct: boolean;
+  items: SelectItem[];
+  from: TableRef[];
+  where?: Expr;
+  groupBy: Expr[];
+  having?: Expr;
+  orderBy: OrderItem[];
+  limit?: number;
+  offset?: number;
+  hints: Hint[];
+  pos: number;
+  end: number;
+}
+export type Stmt =
+  | SelectStmt
+  | { k: 'explain'; q: SelectStmt; pos: number; end: number }
+  | { k: 'insert'; table: string; tpos: number; cols?: { name: string; pos: number; end: number }[]; rows: Expr[][]; pos: number; end: number }
+  | { k: 'delete'; from: TableRef; where?: Expr; hints: Hint[]; pos: number; end: number }
+  | { k: 'update'; from: TableRef; sets: { col: string; e: Expr; pos: number; end: number }[]; where?: Expr; hints: Hint[]; pos: number; end: number }
+  | { k: 'createTable'; name: string; cols: Column[]; pk?: string[]; uniques: string[][]; pos: number; end: number }
+  | { k: 'createIndex'; name: string; table: string; tpos: number; cols: { name: string; pos: number; end: number }[]; unique: boolean; fanout?: number; pos: number; end: number }
+  | { k: 'dropTable' | 'dropIndex'; name: string; pos: number; end: number }
+  | { k: 'analyze'; table?: string; histogram: boolean; pos: number; end: number }
+  | { k: 'flush'; pos: number; end: number };
+
+export const AGGS = new Set(['COUNT', 'SUM', 'AVG', 'MIN', 'MAX']);
+export const isAgg = (e: Expr) => e.k === 'fn' && AGGS.has(e.name);
+
+/** 直接子表达式，供各种遍历使用。 */
+export function kids(e: Expr): Expr[] {
+  switch (e.k) {
+    case 'bin': return [e.l, e.r];
+    case 'un': case 'isnull': return [e.e];
+    case 'in': return [e.e, ...e.list];
+    case 'between': return [e.e, e.lo, e.hi];
+    case 'like': return [e.e, e.pat];
+    case 'case': return [...e.whens.flatMap((w) => [w.c, w.v]), ...(e.els ? [e.els] : [])];
+    case 'fn': return e.args;
+    default: return [];
+  }
+}
+
+export function walk(e: Expr, f: (e: Expr) => void): void {
+  f(e);
+  for (const c of kids(e)) walk(c, f);
+}
+
+/** 自底向上重写：先处理子节点，再对自己调用 f。 */
+export function mapExpr(e: Expr, f: (e: Expr) => Expr): Expr {
+  const m = (x: Expr) => mapExpr(x, f);
+  let n: Expr;
+  switch (e.k) {
+    case 'bin': n = { ...e, l: m(e.l), r: m(e.r) }; break;
+    case 'un': case 'isnull': n = { ...e, e: m(e.e) }; break;
+    case 'in': n = { ...e, e: m(e.e), list: e.list.map(m) }; break;
+    case 'between': n = { ...e, e: m(e.e), lo: m(e.lo), hi: m(e.hi) }; break;
+    case 'like': n = { ...e, e: m(e.e), pat: m(e.pat) }; break;
+    case 'case': n = { ...e, whens: e.whens.map((w) => ({ c: m(w.c), v: m(w.v) })), els: e.els && m(e.els) }; break;
+    case 'fn': n = { ...e, args: e.args.map(m) }; break;
+    default: n = { ...e };
+  }
+  return f(n);
+}
+
+const PREC: Record<string, number> = { OR: 1, AND: 2, '=': 4, '<>': 4, '<': 4, '>': 4, '<=': 4, '>=': 4, '||': 5, '+': 5, '-': 5, '*': 6, '/': 6 };
+
+/**
+ * 把表达式打印成规范文本。它不只是给人看的：
+ * 规划器用它当「指纹」，判断 SELECT 里的表达式是否就是 GROUP BY 里的那个。
+ */
+export function exprText(e: Expr): string {
+  const p = (x: Expr, min: number) => {
+    const t = exprText(x);
+    const pr = x.k === 'bin' ? PREC[x.op] : x.k === 'un' && x.op === 'NOT' ? 3 : ['in', 'between', 'like', 'isnull'].includes(x.k) ? 4 : 9;
+    return pr < min ? `(${t})` : t;
+  };
+  switch (e.k) {
+    case 'lit':
+      return e.v === null ? 'NULL' : typeof e.v === 'number' ? String(e.v) : (e.type === 'DATE' ? 'DATE ' : '') + `'${e.v.replace(/'/g, "''")}'`;
+    case 'col': return e.table ? `${e.table}.${e.name}` : e.name;
+    case 'star': return e.table ? `${e.table}.*` : '*';
+    case 'bin': return `${p(e.l, PREC[e.op])} ${e.op} ${p(e.r, PREC[e.op] + 1)}`;
+    case 'un': return e.op === 'NOT' ? `NOT ${p(e.e, 4)}` : `-${p(e.e, 7)}`;
+    case 'in': return `${p(e.e, 5)} ${e.not ? 'NOT ' : ''}IN (${e.list.map(exprText).join(', ')})`;
+    case 'between': return `${p(e.e, 5)} ${e.not ? 'NOT ' : ''}BETWEEN ${p(e.lo, 5)} AND ${p(e.hi, 5)}`;
+    case 'like': return `${p(e.e, 5)} ${e.not ? 'NOT ' : ''}LIKE ${p(e.pat, 5)}`;
+    case 'isnull': return `${p(e.e, 5)} IS ${e.not ? 'NOT ' : ''}NULL`;
+    case 'case': return `CASE ${e.whens.map((w) => `WHEN ${exprText(w.c)} THEN ${exprText(w.v)}`).join(' ')}${e.els ? ` ELSE ${exprText(e.els)}` : ''} END`;
+    case 'fn': return `${e.name}(${e.star ? '*' : (e.distinct ? 'DISTINCT ' : '') + e.args.map(exprText).join(', ')})`;
+  }
+}
+
+/** 拆开顶层 AND，得到一组可以各自下推的条件。 */
+export function conjuncts(e: Expr | undefined): Expr[] {
+  if (!e) return [];
+  return e.k === 'bin' && e.op === 'AND' ? [...conjuncts(e.l), ...conjuncts(e.r)] : [e];
+}
+
+/** 表达式引用了哪些表别名（绑定之后才有意义）。 */
+export function tablesOf(e: Expr): Set<string> {
+  const s = new Set<string>();
+  walk(e, (x) => x.k === 'col' && x.table && s.add(x.table));
+  return s;
+}

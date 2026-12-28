@@ -1,0 +1,331 @@
+import type { SelectStmt, Stmt } from './ast';
+import { BPlusTree, type BNode, type Entry } from './btree';
+import { gatherIndex, gatherTable, indexable, keyOf, tableRows, type Index, type Table } from './catalog';
+import { bind, compile } from './expr';
+import { exec, insertRows, type ExecCtx, type Gen } from './executor';
+import { lex, type Token } from './lexer';
+import { parse } from './parser';
+import { walkPlan, type OptTrace, type PlanNode } from './plan';
+import { Planner, type PlanOptions } from './planner';
+import { BufferPool, newHeapPage, type HeapPage } from './storage';
+import type { Ev } from './trace';
+import { SqlError, type Column, type Row, type Value } from './types';
+
+export const DEFAULT_POOL = 48;
+export const DEFAULT_FANOUT = 32;
+/** 录像上限：超出后语句照常跑完、计数照常累加，只是不再保存逐步事件 */
+export const MAX_TRACE = 150_000;
+/** 失控保护：例如忘写连接条件的大笛卡尔积 */
+const MAX_STEPS = 15_000_000;
+
+export interface OpStats { rows: number; starts: number; logical: number; physical: number; skipped: number }
+export interface TreeSnap { name: string; table: string; columns: string[]; root: number; nodes: Map<number, BNode>; maxKeys: number }
+export interface HeapSnap { name: string; pages: { id: number; rows: number }[] }
+
+/** 一次执行的全部产物。界面只依赖它，不再回头读数据库，所以之后改数据不影响回放。 */
+export interface RunResult {
+  sql: string;
+  stmt: Stmt;
+  tokens: Token[];
+  plan?: PlanNode;
+  opt?: OptTrace;
+  explainOnly: boolean;
+  columns: { name: string; type: string }[];
+  rows: Row[];
+  message: string;
+  affected: number;
+  events: Ev[];
+  totalEvents: number;
+  truncated: boolean;
+  op: Map<number, OpStats>;
+  logical: number;
+  physical: number;
+  writes: number;
+  ms: number;
+  /** 执行前的现场快照，动画从这里起步 */
+  before: { frames: (number | null)[]; order: number[]; trees: TreeSnap[]; heaps: HeapSnap[] };
+}
+
+export interface DbDump {
+  v: 1;
+  nextId: number;
+  tables: Table[];
+  indexes: { name: string; table: string; columns: string[]; unique: boolean; primary: boolean; maxKeys: number; root: number; nodes: BNode[] }[];
+}
+
+const isRow = (x: unknown): x is Row => Array.isArray(x);
+
+export class Database {
+  tables = new Map<string, Table>();
+  indexes = new Map<string, Index>();
+  pool: BufferPool;
+  private heap = new Map<number, HeapPage>();
+  private nextId = 1;
+  constructor(poolSize = DEFAULT_POOL) { this.pool = new BufferPool(poolSize); }
+
+  private alloc = () => this.nextId++;
+  private table(name: string, pos = 0): Table {
+    const t = this.tables.get(name);
+    if (!t) throw new SqlError(`表 ${name} 不存在`, pos, pos + name.length, `现有的表：${[...this.tables.keys()].join('、') || '（空）'}`, 'ORA-00942');
+    return t;
+  }
+
+  // ---------- 直接调用的接口（建示例库用，比走 SQL 快） ----------
+  createTable(name: string, columns: Column[], pk?: string[], uniques: string[][] = [], comment = ''): Table {
+    if (this.tables.has(name) || this.indexes.has(name)) throw new SqlError(`名称 ${name} 已被占用`, 0, 1, '换个名字，或先 DROP TABLE。', 'ORA-00955');
+    const t: Table = { name, comment, columns, pages: [], rowCount: 0, modified: 0 };
+    this.tables.set(name, t);
+    if (pk) this.createIndex(`PK_${name}`, name, pk, true, DEFAULT_FANOUT, true);
+    uniques.forEach((u, i) => this.createIndex(`UK_${name}_${i + 1}`, name, u, true));
+    return t;
+  }
+  createIndex(name: string, table: string, columns: string[], unique = false, fanout = DEFAULT_FANOUT, primary = false): Index {
+    if (this.indexes.has(name) || this.tables.has(name)) throw new SqlError(`名称 ${name} 已被占用`, 0, 1, '换个索引名。', 'ORA-00955');
+    const t = this.table(table);
+    const colIdx = columns.map((c) => t.columns.findIndex((x) => x.name === c));
+    const dup = [...this.indexes.values()].find((x) => x.table === table && x.columns.join() === columns.join());
+    if (dup) throw new SqlError(`这组列上已经有索引 ${dup.name}`, 0, 1, '同样的列组合不需要第二个索引。', 'ORA-01408');
+    const ix = { name, table, columns, colIdx, unique, primary } as Index;
+    const entries: Entry[] = [];
+    for (const { row, rid } of tableRows(t)) { const key = keyOf(ix, row); if (indexable(key)) entries.push({ key, rid }); }
+    ix.tree = BPlusTree.build(entries, fanout, this.alloc);
+    ix.stats = gatherIndex(ix);
+    if (unique && ix.stats.distinctKeys !== entries.length) throw new SqlError('现有数据里有重复键值，无法创建唯一索引', 0, 1, '去掉 UNIQUE，或先清理重复数据。', 'ORA-01452');
+    this.indexes.set(name, ix);
+    return ix;
+  }
+  /** 批量灌入数据，不产生事件。 */
+  load(table: string, rows: Row[]) {
+    const ctx = this.ctx();
+    for (const _ of insertRows(0, this.table(table), rows.map((row) => ({ row, pos: 0, end: 0 })), ctx)) void _;
+  }
+  /** 重新整理某个索引：批量加载后叶子更紧凑。 */
+  rebuildIndex(name: string) {
+    const ix = this.indexes.get(name)!;
+    this.pool.discard(ix.tree.nodes.keys());
+    ix.tree = BPlusTree.build([...ix.tree.all()], ix.tree.maxKeys, this.alloc);
+    ix.stats = gatherIndex(ix);
+  }
+  analyze(table?: string, histogram = false) {
+    for (const t of table ? [this.table(table)] : this.tables.values()) {
+      t.stats = gatherTable(t, histogram);
+      t.modified = 0;
+      for (const ix of this.indexes.values()) if (ix.table === t.name) ix.stats = gatherIndex(ix);
+    }
+  }
+  setPoolSize(n: number) { this.pool = new BufferPool(n); }
+
+  private ctx(pool = this.pool): ExecCtx {
+    return {
+      tables: this.tables, indexes: this.indexes, pool, undo: [],
+      pageOf: (id) => this.heap.get(id)!,
+      allocHeap: (t) => { const p = newHeapPage(this.alloc()); this.heap.set(p.id, p); t.pages.push(p); return p; },
+    };
+  }
+
+  // ---------- SQL 入口 ----------
+  /** 解析并执行一段脚本，返回每条语句的结果。 */
+  runScript(sql: string): RunResult[] { return parse(sql).map((s) => this.runStmt(sql, s)); }
+  /** 执行单条语句。pool 可以传入独立缓冲池，用于冷启动对比而不打扰主缓冲池。 */
+  run(sql: string, opts: PlanOptions & { pool?: BufferPool } = {}): RunResult { return this.runStmt(sql, parse(sql)[0], opts); }
+
+  /** 只做规划，不执行。 */
+  plan(q: SelectStmt, opts: PlanOptions = {}, poolSize = this.pool.capacity): { plan: PlanNode; opt: OptTrace } {
+    // 从没收集过统计信息的表先补一次，相当于 Oracle 的动态采样
+    for (const r of q.from) { const t = this.tables.get(r.name); if (t && !t.stats) this.analyze(t.name); }
+    const p = new Planner({ tables: this.tables, indexes: this.indexes, poolSize }, opts);
+    return { plan: p.planSelect(q), opt: p.trace };
+  }
+
+  runStmt(src: string, stmt: Stmt, opts: PlanOptions & { pool?: BufferPool } = {}): RunResult {
+    try {
+      return this.dispatch(src, stmt, opts);
+    } catch (e) {
+      if (e instanceof SqlError) {
+        if (e.pos === 0 && e.end <= 1) { e.pos = stmt.pos; e.end = stmt.end; }
+        e.locate(src);
+      }
+      throw e;
+    }
+  }
+
+  private dispatch(src: string, stmt: Stmt, opts: PlanOptions & { pool?: BufferPool }): RunResult {
+    const t0 = performance.now();
+    const pool = opts.pool ?? this.pool;
+    const sql = src.slice(stmt.pos, stmt.end);
+    const res: RunResult = {
+      sql, stmt, tokens: lex(sql), explainOnly: false, columns: [], rows: [], message: '', affected: 0, events: [], totalEvents: 0, truncated: false,
+      op: new Map(), logical: 0, physical: 0, writes: 0, ms: 0, before: { frames: [], order: [], trees: [], heaps: [] },
+    };
+    const root = (op: PlanNode['op'], label: string, cn: string, obj?: string, rows = 1): PlanNode =>
+      ({ id: 0, op, label, cn, obj, children: [], schema: [], rows, cost: 0, startup: 0, self: 0, access: [], filters: [], notes: [] });
+
+    switch (stmt.k) {
+      case 'explain':
+      case 'select': {
+        const q = stmt.k === 'explain' ? stmt.q : stmt;
+        const { plan, opt } = this.plan(q, opts, pool.capacity);
+        res.plan = plan;
+        res.opt = opt;
+        res.columns = plan.schema.map((s) => ({ name: s.name, type: s.type }));
+        this.snapshot(res, [...walkPlan(plan)].flatMap((n) => (n.op === 'INDEX_SCAN' ? [n.obj!] : [])), q.from.map((f) => f.name), pool);
+        if (stmt.k === 'explain') { res.explainOnly = true; res.message = '只生成了执行计划，没有执行。'; break; }
+        this.record(res, exec(plan, this.ctx(pool)), pool, true);
+        res.message = `返回 ${res.affected} 行`;
+        break;
+      }
+      case 'insert': {
+        const t = this.table(stmt.table, stmt.tpos);
+        const names = stmt.cols?.map((c) => {
+          const i = t.columns.findIndex((x) => x.name === c.name);
+          if (i < 0) throw new SqlError(`列 ${c.name} 不存在`, c.pos, c.end, `${t.name} 的列有：${t.columns.map((x) => x.name).join('、')}`, 'ORA-00904');
+          return i;
+        }) ?? t.columns.map((_, i) => i);
+        const rows = stmt.rows.map((r) => {
+          const pos = r[0].pos, end = r[r.length - 1].end;
+          if (r.length !== names.length) throw new SqlError(`VALUES 有 ${r.length} 个值，但需要 ${names.length} 个`, pos, end, `按顺序对应：${names.map((i) => t.columns[i].name).join('、')}`, r.length < names.length ? 'ORA-00947' : 'ORA-00913');
+          const row: Row = t.columns.map(() => null);
+          r.forEach((e, k) => {
+            const b = bind(e, []);
+            if (b.type === 'BOOL') throw new SqlError('VALUES 里需要值，而不是条件', b.pos, b.end);
+            row[names[k]] = compile(b, [])([]) as Value;
+          });
+          return { row, pos, end };
+        });
+        res.plan = root('INSERT', 'INSERT STATEMENT', '插入行', t.name, rows.length);
+        this.snapshot(res, this.indexNames(t.name), [t.name], pool);
+        const ctx = this.ctx(pool);
+        this.atomic(ctx, () => this.record(res, insertRows(0, t, rows, ctx), pool, false));
+        res.message = `已插入 ${res.affected} 行`;
+        break;
+      }
+      case 'delete':
+      case 'update': {
+        const t = this.table(stmt.from.name, stmt.from.pos);
+        if (!t.stats) this.analyze(t.name);
+        const pl = new Planner({ tables: this.tables, indexes: this.indexes, poolSize: pool.capacity }, opts);
+        res.plan = pl.planModify(stmt.k === 'delete' ? 'DELETE' : 'UPDATE', stmt.from, stmt.where, stmt.hints, stmt.k === 'update' ? stmt.sets : []);
+        res.opt = pl.trace;
+        this.snapshot(res, this.indexNames(t.name), [t.name], pool);
+        const ctx = this.ctx(pool);
+        this.atomic(ctx, () => this.record(res, exec(res.plan!, ctx), pool, false));
+        res.message = `已${stmt.k === 'delete' ? '删除' : '更新'} ${res.affected} 行`;
+        break;
+      }
+      case 'createTable':
+        this.createTable(stmt.name, stmt.cols, stmt.pk, stmt.uniques);
+        res.message = `表 ${stmt.name} 已创建`;
+        break;
+      case 'createIndex': {
+        const t = this.table(stmt.table, stmt.tpos);
+        const names = stmt.cols.map((c) => c.name);
+        for (const c of stmt.cols) if (!t.columns.some((x) => x.name === c.name)) throw new SqlError(`列 ${c.name} 不存在`, c.pos, c.end, `${t.name} 的列有：${t.columns.map((x) => x.name).join('、')}`, 'ORA-00904');
+        if (new Set(names).size < names.length) throw new SqlError('索引列重复', stmt.cols[0].pos, stmt.cols[stmt.cols.length - 1].end, '', 'ORA-00957');
+        const ix = this.createIndex(stmt.name, stmt.table, names, stmt.unique, stmt.fanout);
+        res.message = `索引 ${ix.name} 已创建：树高 ${ix.stats.height}，叶子 ${ix.stats.leafBlocks} 块，聚簇因子 ${ix.stats.clustering}`;
+        break;
+      }
+      case 'dropTable': {
+        const t = this.table(stmt.name, stmt.end - stmt.name.length);
+        for (const n of this.indexNames(t.name)) this.dropIndex(n);
+        this.pool.discard(t.pages.map((p) => p.id));
+        for (const p of t.pages) this.heap.delete(p.id);
+        this.tables.delete(t.name);
+        res.message = `表 ${t.name} 已删除`;
+        break;
+      }
+      case 'dropIndex': {
+        const ix = this.indexes.get(stmt.name);
+        if (!ix) throw new SqlError(`索引 ${stmt.name} 不存在`, stmt.pos, stmt.end, `现有的索引：${[...this.indexes.keys()].join('、')}`, 'ORA-01418');
+        if (ix.primary) throw new SqlError(`${ix.name} 是主键索引，不能删除`, stmt.pos, stmt.end, '', 'ORA-02429');
+        this.dropIndex(ix.name);
+        res.message = `索引 ${stmt.name} 已删除`;
+        break;
+      }
+      case 'analyze':
+        if (stmt.table) this.table(stmt.table, stmt.end - stmt.table.length);
+        this.analyze(stmt.table, stmt.histogram);
+        res.message = `已收集${stmt.table ? ` ${stmt.table} ` : '全部表'}的统计信息${stmt.histogram ? '（含直方图）' : ''}`;
+        break;
+      case 'flush':
+        this.pool.flush();
+        res.message = '缓冲池已清空，下一次访问都会是物理读';
+        break;
+    }
+    res.ms = performance.now() - t0;
+    return res;
+  }
+
+  private indexNames(table: string) { return [...this.indexes.values()].filter((x) => x.table === table).map((x) => x.name); }
+  private dropIndex(name: string) {
+    this.pool.discard(this.indexes.get(name)!.tree.nodes.keys());
+    this.indexes.delete(name);
+  }
+
+  treeSnap(name: string): TreeSnap {
+    const ix = this.indexes.get(name)!;
+    return { name, table: ix.table, columns: ix.columns, root: ix.tree.root, nodes: new Map(ix.tree.nodes), maxKeys: ix.tree.maxKeys };
+  }
+  private snapshot(res: RunResult, indexes: string[], tables: string[], pool: BufferPool) {
+    res.before = {
+      frames: [...pool.frames], order: pool.order(),
+      trees: [...new Set(indexes)].map((n) => this.treeSnap(n)),
+      heaps: [...new Set(tables)].flatMap((n) => { const t = this.tables.get(n); return t ? [{ name: n, pages: t.pages.map((p) => ({ id: p.id, rows: p.rows.length })) }] : []; }),
+    };
+  }
+
+  /** 语句级原子性：中途出错就把已做的修改倒着撤销。 */
+  private atomic(ctx: ExecCtx, f: () => void) {
+    try { f(); } catch (e) { for (const u of ctx.undo.reverse()) u(); throw e; }
+  }
+
+  /** 驱动最外层生成器，一边统计一边录下事件。 */
+  private record(res: RunResult, gen: Gen, pool: BufferPool, keepRows: boolean) {
+    const l0 = pool.logical, p0 = pool.physical, w0 = pool.writes;
+    const stat = (id: number) => { let s = res.op.get(id); if (!s) res.op.set(id, (s = { rows: 0, starts: 0, logical: 0, physical: 0, skipped: 0 })); return s; };
+    let steps = 0;
+    for (const x of gen) {
+      if (isRow(x)) {
+        res.affected++;
+        if (keepRows && res.rows.length < 5000) res.rows.push(x);
+        continue;
+      }
+      if (++steps > MAX_STEPS) throw new SqlError('这条语句执行的步骤太多，已中止', 0, 1, '看看是不是漏写了连接条件，造成了笛卡尔积。', 'ORA-01013');
+      switch (x.t) {
+        case 'open': stat(x.op).starts++; break;
+        case 'row': stat(x.op).rows++; break;
+        case 'skip': stat(x.op).skipped++; break;
+        case 'page': { const s = stat(x.op); s.logical++; if (!x.hit) s.physical++; break; }
+      }
+      if (res.events.length < MAX_TRACE) res.events.push(x);
+    }
+    res.totalEvents = steps;
+    res.truncated = steps > res.events.length;
+    res.logical = pool.logical - l0;
+    res.physical = pool.physical - p0;
+    res.writes = pool.writes - w0;
+  }
+
+  // ---------- 存取 ----------
+  dump(): DbDump {
+    return {
+      v: 1, nextId: this.nextId, tables: [...this.tables.values()],
+      indexes: [...this.indexes.values()].map((x) => ({ name: x.name, table: x.table, columns: x.columns, unique: x.unique, primary: x.primary, maxKeys: x.tree.maxKeys, root: x.tree.root, nodes: [...x.tree.nodes.values()] })),
+    };
+  }
+  static restore(d: DbDump, poolSize = DEFAULT_POOL): Database {
+    const db = new Database(poolSize);
+    db.nextId = d.nextId;
+    for (const t of d.tables) { db.tables.set(t.name, t); for (const p of t.pages) db.heap.set(p.id, p); }
+    for (const x of d.indexes) {
+      const t = db.tables.get(x.table)!;
+      const tree = new BPlusTree(x.maxKeys, db.alloc, false);
+      tree.root = x.root;
+      for (const n of x.nodes) tree.nodes.set(n.id, n);
+      const ix: Index = { name: x.name, table: x.table, columns: x.columns, unique: x.unique, primary: x.primary, colIdx: x.columns.map((c) => t.columns.findIndex((y) => y.name === c)), tree, stats: null! };
+      ix.stats = gatherIndex(ix);
+      db.indexes.set(x.name, ix);
+    }
+    return db;
+  }
+}

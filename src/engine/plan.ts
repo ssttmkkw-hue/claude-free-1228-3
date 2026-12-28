@@ -1,0 +1,76 @@
+import type { Expr } from './ast';
+import type { Slot } from './expr';
+
+export type Op =
+  | 'DUAL' | 'TABLE_FULL' | 'INDEX_SCAN' | 'TABLE_ROWID' | 'NL_JOIN' | 'HASH_JOIN' | 'FILTER' | 'SORT' | 'HASH_AGG' | 'SCALAR_AGG'
+  | 'DISTINCT' | 'STOPKEY' | 'SELECT' | 'INSERT' | 'DELETE' | 'UPDATE' | 'DDL';
+
+export interface IndexScan {
+  kind: 'unique' | 'range' | 'full' | 'inlist';
+  eq: Expr[];
+  low?: { e: Expr; inc: boolean };
+  high?: { e: Expr; inc: boolean };
+  inList?: Expr[];
+  desc: boolean;
+  covering: boolean;
+}
+export interface SortKey { e: Expr; desc: boolean; nullsFirst: boolean }
+
+/** 执行计划节点。估算值由规划器填写，实际值由执行时的统计另外保存。 */
+export interface PlanNode {
+  id: number;
+  op: Op;
+  /** Oracle 风格的操作名 */
+  label: string;
+  cn: string;
+  obj?: string;
+  alias?: string;
+  children: PlanNode[];
+  schema: Slot[];
+  /** 单次启动预计输出行数 */
+  rows: number;
+  /** 累计代价（含子节点），已乘上循环次数 */
+  cost: number;
+  /** 吐出第一行之前要付出的代价；阻塞算子（排序、哈希构建）这一项很高 */
+  startup: number;
+  /** 本节点自身的代价 */
+  self: number;
+  order?: string[];
+  consts?: string[];
+  access: Expr[];
+  filters: Expr[];
+  notes: string[];
+  scan?: IndexScan;
+  /** 外连接时保留哪一侧：对应 children 下标 */
+  preserved?: 0 | 1;
+  keys?: [Expr[], Expr[]];
+  sort?: SortKey[];
+  topN?: number;
+  groups?: Expr[];
+  aggs?: Expr[];
+  items?: { e: Expr; name: string }[];
+  limit?: number;
+  offset?: number;
+}
+
+export interface Candidate { root: PlanNode; cost: number; chosen: boolean; summary: string; reason: string; hint: string }
+export interface PathInfo { desc: string; cost: number; rows: number; reads: number; chosen: boolean; reason: string }
+export interface RelInfo { alias: string; table: string; rows: number; estRows: number; blocks: number; stale: boolean; preds: { text: string; sel: number; how: string }[]; paths: PathInfo[]; notes: string[] }
+/** 优化过程的完整记录，供「优化器」面板展示。 */
+export interface OptTrace { rels: RelInfo[]; candidates: Candidate[]; rewrites: string[]; warnings: string[]; considered: number }
+
+export function* walkPlan(n: PlanNode): Generator<PlanNode> {
+  yield n;
+  for (const c of n.children) yield* walkPlan(c);
+}
+
+/** 代价常数。单位「1」等于一次随机单块物理读。 */
+export const COST = {
+  randRead: 1,
+  /** 全表扫描用多块读，平均到每块更便宜 */
+  seqRead: 0.6,
+  /** 块已在缓冲池里时的逻辑读 */
+  cached: 0.1,
+  cpuRow: 0.005,
+  hashRow: 0.01,
+};
