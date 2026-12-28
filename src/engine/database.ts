@@ -16,7 +16,7 @@ export const DEFAULT_FANOUT = 32;
 /** 录像上限：超出后语句照常跑完、计数照常累加，只是不再保存逐步事件 */
 export const MAX_TRACE = 150_000;
 /** 失控保护：例如忘写连接条件的大笛卡尔积 */
-const MAX_STEPS = 15_000_000;
+const MAX_STEPS = 8_000_000;
 
 export interface OpStats { rows: number; starts: number; logical: number; physical: number; skipped: number }
 export interface TreeSnap { name: string; table: string; columns: string[]; root: number; nodes: Map<number, BNode>; maxKeys: number }

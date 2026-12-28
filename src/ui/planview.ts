@@ -2,7 +2,7 @@ import { fmtNum, walkPlan, type PlanNode, type RunResult } from '../engine';
 import { clip, esc } from './dom';
 import type { Frame } from './replay';
 
-const W = 232, H = 61, GX = 18, GY = 20;
+const W = 262, H = 61, GX = 18, GY = 20;
 interface Pos { n: PlanNode; x: number; y: number }
 
 /** 画在下方的节点：输入子树，以及表达式里的子查询。 */
