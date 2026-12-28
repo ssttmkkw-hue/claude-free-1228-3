@@ -42,6 +42,7 @@ npm run build      # 产物是 dist/index.html，单个文件，可放到任何�
 | 解剖台 · 步骤 | 每一步的中文说明，点击可跳转 |
 | 计划对比 | 两条 SQL 或两种走法并排赛跑，比较代价、逻辑读和物理读 |
 | B+ 树标本 | 不写 SQL，直接插入、查找、删除、范围扫描一棵树 |
+| 事务实验室 | 两个会话并排操作，看版本链、行锁、等待和死锁；六个剧本，也可自由输入 |
 | 数据字典 | 表结构、统计信息、索引和聚簇因子，一键重置数据 |
 
 可以先试这几条：
@@ -76,6 +77,11 @@ FROM dept d JOIN emp e ON e.deptno = d.deptno;
 - 代价优化器：连接顺序枚举、选择率估算、聚簇因子、覆盖索引、借索引免排序、谓词下推、外连接消除、子查询展开（半连接、反连接，正确处理 `NOT IN` 遇到 NULL）、可选直方图
 - Oracle 风格提示：`FULL`、`INDEX`、`NO_INDEX`、`USE_NL`、`USE_HASH`、`LEADING`、`NO_UNNEST`
 
+**事务**（在独立的「事务实验室」里）
+- 多版本读：SCN 快照，沿 UNDO 链找旧版本；读不加锁，写加行锁
+- 读已提交与可串行化，`SELECT … FOR UPDATE [NOWAIT]`，等锁后按新值重新执行
+- 死锁检测（ORA-00060 只回滚一条语句）、无法串行化（ORA-08177），行为与 Oracle 一致
+
 **数据**
 - 内置商店订单（客户、商品、订单、明细）和员工部门两套中文示例，共六张表
 - 所有改动自动保存在浏览器本地，可以一键重置
@@ -87,7 +93,8 @@ FROM dept d JOIN emp e ON e.deptno = d.deptno;
 - 数据块是 1 KB（Oracle 默认 8 KB），每个索引节点默认最多 32 个键，这样几千行数据就能看出层次
 - 代价公式是简化版，常数写在 [`src/engine/plan.ts`](src/engine/plan.ts)，「优化器」面板底部也有说明
 - `CREATE INDEX … FANOUT n` 是这里特有的写法，用来指定每个节点最多几个键，方便观察分裂
-- 暂时没有事务，也不支持 `UNION`、`CONNECT BY` 和函数索引
+- 解剖台里每条语句自动提交，事务只在「事务实验室」里模拟
+- 暂不支持 `UNION`、`CONNECT BY` 和函数索引
 
 ## 测试
 
@@ -105,6 +112,7 @@ npm run build && npm run e2e   # 用本机 Chrome 走一遍界面
 src/engine/   数据库引擎，零依赖，可单独使用
   lexer → parser → planner → executor     一条 SQL 的必经之路
   btree.ts  storage.ts  catalog.ts        索引、数据块与缓冲池、表和统计信息
+  mvcc.ts                                 事务模拟器
 src/data/     示例数据和引导实验
 src/ui/       界面；replay.ts 负责把执行事件重放成画面
 tests/        测试
@@ -114,7 +122,6 @@ tests/        测试
 
 ## 后续计划
 
-- 事务实验室：双会话时间线，演示多版本读、行锁、死锁和隔离级别
 - 慢查询闯关：在读取次数预算内完成调优
 - 导入 CSV，粘贴 `DBMS_XPLAN` 文本生成计划树
 - 重做日志与崩溃恢复动画

@@ -141,6 +141,7 @@ export class Parser {
       this.expect('SYSTEM'); this.expect('FLUSH'); this.expect('BUFFER_CACHE');
       return done({ k: 'flush' as const });
     }
+    if (this.is('COMMIT', 'ROLLBACK', 'SAVEPOINT', 'SET')) this.fail(`解剖台里每条语句执行完就自动提交，用不到 ${t.text}`, '想看事务、锁和隔离级别，请去「事务实验室」。', '');
     const verbs = ['SELECT', 'WITH', 'INSERT', 'CREATE', 'DROP', 'DELETE', 'UPDATE', 'ANALYZE', 'EXPLAIN'];
     const s = t.type === 'ident' ? suggest(t.text, verbs) : undefined;
     this.fail(`不认识的语句开头${this.show(t)}`, s ? `你是不是想写 ${s}？` : `语句要以 ${verbs.join('、')} 之一开头。`, 'ORA-00900');

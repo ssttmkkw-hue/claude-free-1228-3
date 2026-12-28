@@ -10,4 +10,5 @@ export * from './plan';
 export { Planner, planText, fmtNum, type PlanOptions } from './planner';
 export * from './trace';
 export * from './database';
+export * from './mvcc';
 export { FUNCTION_NAMES } from './expr';

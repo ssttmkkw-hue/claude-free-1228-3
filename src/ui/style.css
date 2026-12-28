@@ -223,3 +223,27 @@ details { margin-top: 16px; color: var(--ink-2); font-size: 13px; } summary { cu
   .top { gap: 4px 14px; padding-top: 6px; } .top nav { order: 3; width: 100%; overflow-x: auto; } .top nav button { min-height: 40px; } .tools { flex-wrap: wrap; }
 }
 @media (prefers-reduced-motion: reduce) { * { animation: none !important; transition: none !important; } }
+
+/* 事务实验室 */
+.txpick { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 14px; } .txpick .on { background: var(--brand); color: var(--brand-ink); border-color: var(--brand); }
+.txcols { display: grid; grid-template-columns: minmax(0, 7fr) minmax(320px, 5fr); gap: 24px; align-items: start; }
+.txsay { font: 600 16px/1.7 var(--serif); margin: 4px 0; min-height: 54px; }
+.txgrid { display: grid; grid-template-columns: 1fr 62px 1fr; gap: 6px 0; margin: 14px 0; align-items: start; }
+.txgrid > .empty { grid-column: 1 / -1; }
+.txhead { background: var(--surface); padding: 8px 12px; border-top: 3px solid var(--brand); display: flex; gap: 12px; align-items: baseline; flex-wrap: wrap; font-size: 12.5px; color: var(--ink-2); position: sticky; top: -18px; z-index: 1; }
+.txhead.B { border-top-color: var(--syn-fn); } .waiting { color: var(--red); }
+.txscn, .txtick { text-align: center; font: 12px var(--mono); color: var(--ink-3); } .txscn b { display: block; font-size: 16px; color: var(--ink); } .txscn small { font: 11px var(--sans); }
+.txtick { align-self: stretch; padding-top: 9px; background: linear-gradient(var(--line), var(--line)) center / 1px 100% no-repeat; } .txtick::first-line { background: var(--bg); }
+.txe { background: var(--raise); border: 1px solid var(--line-2); border-left: 3px solid var(--brand); border-radius: 4px; padding: 8px 11px; font-size: 13px; min-width: 0; }
+.txe.B { border-left-color: var(--syn-fn); } .txe code { font-weight: 600; overflow-wrap: anywhere; } .txe p { color: var(--ink-2); } .txe .mini { width: auto; margin: 5px 0; } .txe[tabindex] { cursor: pointer; }
+.txe.on { outline: 2px solid var(--hot); } .txe.k-error { background: var(--red-soft); } .txe.k-wait { background: var(--hot-soft); } .txe.pending { border-style: dashed; }
+.txinputs { display: grid; grid-template-columns: 1fr 1fr; gap: 62px; } .txinput input { width: 100%; font-family: var(--mono); font-size: 12.5px; } .txinput > div { display: flex; gap: 5px; margin-top: 6px; flex-wrap: wrap; } .txinput select { width: 78px; }
+.block { background: var(--surface); padding: 14px 16px; border-radius: 6px; position: sticky; top: 0; }
+.vrow { display: flex; gap: 12px; padding: 11px 0; border-bottom: 1px solid var(--line-2); align-items: center; } .vlock { width: 84px; flex: none; display: flex; flex-direction: column; gap: 2px; } .vlock b { font-family: var(--serif); } .vlock small { color: var(--ink-3); }
+.lock, .queue { font-size: 12px; font-weight: 600; } .lock.A, .queue.A { color: var(--brand); } .lock.B, .queue.B { color: var(--syn-fn); }
+.chain-row { display: flex; align-items: center; gap: 6px; overflow-x: auto; padding: 3px; } .arrow { color: var(--ink-3); font-style: normal; }
+.ver { border: 1.5px solid var(--ink-3); border-radius: 5px; padding: 5px 10px; background: var(--raise); min-width: 88px; display: grid; } .ver b { font: 600 17px/1.3 var(--serif); font-variant-numeric: tabular-nums; } .ver small { color: var(--ink-2); font-size: 11.5px; min-height: 17px; } .ver em { font: 11px var(--mono); color: var(--ink-3); }
+.ver.old { background: var(--bg); border-color: var(--line); } .ver.dirty { border-style: dashed; border-width: 2px; } .ver.dirty.A { border-color: var(--brand); } .ver.dirty.B { border-color: var(--syn-fn); } .ver.seen { outline: 3px solid var(--hot); outline-offset: 1px; }
+.waitgraph { background: var(--hot-soft); padding: 8px 12px; border-radius: 5px; margin-top: 12px; font-weight: 600; }
+@media (max-width: 1100px) { .txcols { grid-template-columns: minmax(0, 1fr); } .block { position: static; } }
+@media (max-width: 640px) { .txgrid { grid-template-columns: 1fr 34px 1fr; } .txinputs { gap: 12px; } .txhead { padding: 6px; } .txe { padding: 6px; } }

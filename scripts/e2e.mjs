@@ -80,6 +80,12 @@ await page.waitForTimeout(300);
 ok((await page.locator('.specimen .tn').count()) > 5, 'B+ 树标本可插入与扫描');
 await shot('09-标本');
 
+await view('事务实验室');
+await page.getByRole('button', { name: '死锁' }).click();
+for (let i = 0; i < 4; i++) await page.getByRole('button', { name: /^下一步/ }).click();
+ok(/ORA-00060/.test(await text('.txgrid')), '事务实验室演示死锁');
+await shot('14-事务');
+
 await view('数据字典');
 ok((await page.locator('section.table').count()) === 7, '数据字典列出 7 张表');
 await page.getByRole('button', { name: '看树' }).first().click();
